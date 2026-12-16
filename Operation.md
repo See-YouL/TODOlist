@@ -27,6 +27,26 @@
 
 ## 操作记录
 
+### 2026-12-16 22:31:30 (+08:00)
+
+- **修改的文件**：
+  - `Project/src-tauri/Cargo.toml`、`Project/src-tauri/Cargo.lock`（修改）
+  - `Project/src-tauri/src/db/mod.rs`（新增）
+  - `Project/src-tauri/src/commands/mod.rs`（新增）
+  - `Project/src-tauri/src/lib.rs`（修改）
+  - `Project/src/types/todo.ts`（新增）
+  - `Project/src/api/todo.ts`（新增）
+  - `Project/src/components/FloatingView.vue`（新增）
+  - `Project/src/App.vue`、`Project/src/style.css`（修改）
+  - `README.md`、`AGENTS.md`、`Operation.md`（修改）
+- **修改文件的作用**：
+  - 执行 Phase 1 计划，在 Rust 后端引入 `rusqlite`（bundled）与 `chrono`，实现 SQLite 本地持久化（`todos` 表与 `app_settings` 表）、逾期未完成顺延及全套待办 IPC 命令（`todo_list_by_date`、`todo_list_future`、`todo_get_summary`、`todo_create`、`todo_toggle`、`todo_update`、`todo_delete`、`todo_rollover_overdue`、`settings_get`、`settings_update`）。
+  - 实现 Vue 3 置顶悬浮主界面 `FloatingView.vue`，包含今日/未来日程切换、快速输入（支持快捷日期/日期选择、提醒时间与优先级）、点击完成与撤销（含 `<TransitionGroup>` 动效）、行内编辑/删除、以及零点跨天自动刷新与昨日未完成顺延开关。
+  - 完成 `pnpm build`、`cargo test`（2 项数据库持久化与顺延单测全通过）与 `cargo build` 编译验证。
+  - 同步更新 `README.md` 和 `AGENTS.md` 的目录结构，并在 `Operation.md` 顶部追加本次操作日志。
+- **Agent 工具**：Antigravity
+- **大语言模型**：Gemini 4 Neon (Medium)
+
 ### 2026-12-16 22:11:00 (+08:00)
 
 - **修改的文件**：

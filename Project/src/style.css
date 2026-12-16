@@ -13,3 +13,39 @@ body,
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
+
+.todo-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.todo-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.todo-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+
+.todo-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
+
+.todo-list-enter-active,
+.todo-list-leave-active {
+  transition: all 0.2s ease;
+}
+
+.todo-list-enter-from {
+  opacity: 0;
+  transform: translateY(-6px);
+}
+
+.todo-list-leave-to {
+  opacity: 0;
+  transform: translateX(12px);
+}
+
+.todo-list-move {
+  transition: transform 0.22s ease;
+}

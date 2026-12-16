@@ -1,0 +1,39 @@
+export interface TodoItem {
+  id: number;
+  title: string;
+  scheduled_date: string; // YYYY-MM-DD
+  remind_at: string | null; // YYYY-MM-DDTHH:mm
+  is_completed: boolean;
+  completed_at: string | null;
+  priority: number; // 0 = 普通, 1 = 重要, 2 = 紧急
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TodoSummary {
+  date: string;
+  total: number;
+  completed: number;
+  pending: number;
+  next_todo: TodoItem | null;
+}
+
+export interface AppSettings {
+  auto_rollover_overdue: boolean;
+}
+
+export interface CreateTodoPayload {
+  title: string;
+  scheduled_date: string;
+  remind_at: string | null;
+  priority: number;
+}
+
+export interface UpdateTodoPayload {
+  id: number;
+  title: string;
+  scheduled_date: string;
+  remind_at: string | null;
+  priority: number;
+}

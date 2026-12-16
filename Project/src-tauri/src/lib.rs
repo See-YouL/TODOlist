@@ -1,3 +1,7 @@
+mod commands;
+mod db;
+
+use chrono::Local;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -35,6 +39,23 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            let app_data_dir = app.path().app_data_dir()?;
+            let db_path = app_data_dir.join("todolist.db");
+            let db_state = db::init_db(&db_path).map_err(std::io::Error::other)?;
+
+            {
+                if let Ok(conn) = db_state.0.lock() {
+                    if let Ok(settings) = db::get_settings(&conn) {
+                        if settings.auto_rollover_overdue {
+                            let today = Local::now().format("%Y-%m-%d").to_string();
+                            let _ = db::rollover_overdue_todos(&conn, &today);
+                        }
+                    }
+                }
+            }
+
+            app.manage(db_state);
+
             let toggle_item =
                 MenuItem::with_id(app, "toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
@@ -68,7 +89,19 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![quit_app])
+        .invoke_handler(tauri::generate_handler![
+            quit_app,
+            commands::todo_list_by_date,
+            commands::todo_list_future,
+            commands::todo_get_summary,
+            commands::todo_create,
+            commands::todo_toggle,
+            commands::todo_update,
+            commands::todo_delete,
+            commands::todo_rollover_overdue,
+            commands::settings_get,
+            commands::settings_update,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
