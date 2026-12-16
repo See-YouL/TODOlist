@@ -27,6 +27,22 @@
 
 ## 操作记录
 
+### 2026-12-17 04:44:59 (+08:00)
+
+- **修改的文件**：`Project/src-tauri/src/window/mod.rs`、`Project/src-tauri/tauri.conf.json`、`Project/src-tauri/capabilities/default.json`、`Project/src/api/window.ts`、`Project/src/components/FloatingView.vue`、`Project/src/components/DockedBarView.vue`、`AGENTS.md`、`README.md`、`Operation.md`。
+- **修改文件的作用**：改用应用内拖动避免系统贴靠，增加八方向缩放、最小尺寸和停靠尺寸恢复，按指针事件位移提交缩放，更新使用说明和目录。
+- **验证**：前端与桌面构建成功，7 项 Rust 测试通过。初版实测悬浮缩放、左侧吸附及拖离恢复成功。展开缩放出现跳变后已修正取值方式，用户停止桌面操作，最终实机复测未完成。
+- **Agent 工具**：Codex
+- **大语言模型**：GPT-6
+
+### 2026-12-17 04:21:42 (+08:00)
+
+- **修改的文件**：新增 `Project/src-tauri/src/window/mod.rs`、`Project/src/api/window.ts`、`Project/src/components/DockedBarView.vue`。修改 `Project/src-tauri/src/lib.rs`、`Project/src-tauri/Cargo.toml`、`Project/src-tauri/Cargo.lock`、`Project/src/components/FloatingView.vue`、`README.md`、`AGENTS.md`、`Operation.md`。
+- **修改文件的作用**：实现 Phase 2 的 Win32 工作区检测、三边吸附与脱离、DPI 换算、今日摘要信息条、悬停展开和编辑锁定，补充测试、使用说明并同步目录结构。
+- **验证**：前端类型检查和生产构建通过，Rust 5 项测试通过（含隐藏原生窗口定位测试）。Clippy 仅报告 3 项已有警告。混合 DPI 多屏拖动和悬停视觉效果尚未实机验收。
+- **Agent 工具**：Codex
+- **大语言模型**：GPT-6
+
 ### 2026-12-16 22:31:30 (+08:00)
 
 - **修改的文件**：

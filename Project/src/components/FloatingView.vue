@@ -21,6 +21,9 @@ import {
   todoUpdate,
 } from "../api/todo";
 
+import DockedBarView from "./DockedBarView.vue";
+import { useDock } from "../api/window";
+
 type ActiveTab = "today" | "future";
 
 const appWindow = getCurrentWindow();
@@ -59,6 +62,20 @@ const editTitle = ref("");
 const editDate = ref("");
 const editRemindTime = ref("");
 const editPriority = ref(0);
+
+const grips = {
+  n: "inset-x-3 top-0 h-3 cursor-n-resize",
+  s: "inset-x-3 bottom-0 h-3 cursor-s-resize",
+  w: "inset-y-3 left-0 w-3 cursor-w-resize",
+  e: "inset-y-3 right-0 w-3 cursor-e-resize",
+  nw: "left-0 top-0 size-4 cursor-nw-resize",
+  ne: "right-0 top-0 size-4 cursor-ne-resize",
+  sw: "left-0 bottom-0 size-4 cursor-sw-resize",
+  se: "right-0 bottom-0 size-4 cursor-se-resize",
+};
+const { bar, enter, leave, expand, press, move, finish } = useDock(computed(() =>
+  showSettings.value || showCreateOptions.value || editingId.value !== null
+));
 
 const priorityOptions = [
   { value: 0, label: "普通", dotClass: "bg-slate-400" },
@@ -208,8 +225,8 @@ async function quitApp() {
   await invoke("quit_app");
 }
 
-function handleDockPlaceholder() {
-  showNotice("边缘吸附信息条将在 Phase 2 启用");
+function showDockHelp() {
+  showNotice("拖动标题栏贴边，拖动四边或四角调整大小");
 }
 
 async function toggleAutoRollover() {
@@ -356,14 +373,25 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
 </script>
 
 <template>
-  <div class="h-screen w-screen bg-transparent p-2">
-    <div
+  <div
+    class="relative h-screen w-screen bg-transparent" :class="{ 'p-2': !bar }"
+    @mouseenter="enter" @mouseleave="leave"
+    @pointerdown="press" @pointermove="move" @pointerup="finish"
+    @pointercancel="finish" @lostpointercapture="finish"
+  >
+    <template v-if="!bar">
+      <div v-for="(classes, direction) in grips" :key="direction"
+        :data-grip="direction" aria-hidden="true"
+        class="absolute z-50 touch-none" :class="classes" />
+    </template>
+    <DockedBarView v-if="bar" :edge="bar" :summary="summary" @expand="expand" />
+    <div v-show="!bar"
       class="relative flex h-full w-full flex-col overflow-hidden rounded-2xl border border-white/15 bg-slate-900/92 text-slate-100 shadow-2xl backdrop-blur-md"
     >
       <!-- 顶部极简栏（支持拖拽） -->
       <header
-        data-tauri-drag-region
-        class="flex h-11 shrink-0 items-center justify-between border-b border-white/10 px-2.5"
+        data-grip="drag"
+        class="flex h-11 touch-none cursor-grab active:cursor-grabbing shrink-0 items-center justify-between border-b border-white/10 px-2.5"
       >
         <div class="flex items-center gap-1">
           <button
@@ -435,9 +463,9 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
 
           <button
             type="button"
-            title="边缘吸附（Phase 2）"
+            title="拖动与缩放说明"
             class="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-white/10 hover:text-slate-100"
-            @click="handleDockPlaceholder"
+            @click="showDockHelp"
           >
             <svg
               class="h-3.5 w-3.5"

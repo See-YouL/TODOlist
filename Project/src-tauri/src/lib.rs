@@ -1,5 +1,7 @@
 mod commands;
 mod db;
+#[cfg(windows)]
+mod window;
 
 use chrono::Local;
 use tauri::{
@@ -55,6 +57,8 @@ pub fn run() {
             }
 
             app.manage(db_state);
+            #[cfg(windows)]
+            window::install(app.handle())?;
 
             let toggle_item =
                 MenuItem::with_id(app, "toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
@@ -91,6 +95,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             quit_app,
+            #[cfg(windows)]
+            window::window_dock,
+            #[cfg(windows)]
+            window::window_set_lock_expanded,
             commands::todo_list_by_date,
             commands::todo_list_future,
             commands::todo_get_summary,
