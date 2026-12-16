@@ -27,6 +27,21 @@
 
 ## 操作记录
 
+### 2026-12-16 22:11:00 (+08:00)
+
+- **修改的文件**：
+  - `Project/`（新增 Tauri v2 + Vue 3 + TypeScript + Tailwind CSS 脚手架工程，含 `package.json`、`vite.config.ts`、`index.html`、`src/App.vue`、`src/main.ts`、`src/style.css`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/capabilities/default.json`、`src-tauri/src/lib.rs` 等文件）
+  - `README.md`（修改）
+  - `AGENTS.md`（修改）
+  - `Operation.md`（修改）
+- **修改文件的作用**：
+  - 执行 Phase 0 计划，在 `Project/` 下初始化 Tauri v2 + Vue 3 + TypeScript + Tailwind CSS 桌面应用工程。
+  - 配置无边框透明圆角置顶窗口（`decorations: false`、`transparent: true`、`alwaysOnTop: true`、`skipTaskbar: true`），接入 `tauri-plugin-single-instance` 防止多开，并配置系统托盘图标（左键显示/隐藏、右键菜单切换与退出）。
+  - 完成 `pnpm build`（`vue-tsc` + `vite build`）与 `cargo build` 全量编译链接验证。
+  - 修改 `README.md` 和 `AGENTS.md` 同步最新工程目录结构，并在 `Operation.md` 顶部追加本次操作日志。
+- **Agent 工具**：Antigravity
+- **大语言模型**：Gemini 4 Neon (Medium)
+
 ### 2026-12-16 20:54:43 (+08:00)
 
 - **修改的文件**：
