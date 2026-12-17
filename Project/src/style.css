@@ -23,12 +23,29 @@ body,
 }
 
 .todo-scroll::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.25);
+  background: rgba(148, 163, 184, 0.28);
   border-radius: 9999px;
 }
 
 .todo-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.45);
+  background: rgba(148, 163, 184, 0.48);
+}
+
+[data-theme="light"] .todo-scroll::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.25);
+}
+
+[data-theme="light"] .todo-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.45);
+}
+
+.opacity-slider {
+  accent-color: #10b981;
+  cursor: pointer;
+}
+
+[data-theme="midnight"] .opacity-slider {
+  accent-color: #818cf8;
 }
 
 .todo-list-enter-active,

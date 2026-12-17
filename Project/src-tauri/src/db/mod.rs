@@ -1,13 +1,32 @@
 use chrono::{Duration, Local, NaiveDateTime};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const DEFAULT_GLOBAL_SHORTCUT: &str = "Alt+Space";
+pub const DEFAULT_BLUR_OPACITY: u8 = 78;
+pub const DEFAULT_EXPAND_MODE: &str = "hover";
+pub const DEFAULT_THEME: &str = "slate";
+const MAX_BACKUPS: usize = 5;
 
 pub struct DbState(pub Mutex<Connection>);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbHealthStatus {
+    pub recovered: bool,
+    pub recovery_notice: Option<String>,
+    pub backup_count: usize,
+    pub last_backup_at: Option<String>,
+    pub backup_dir: String,
+}
+
+pub struct DbHealthState {
+    pub backup_dir: PathBuf,
+    pub status: Mutex<DbHealthStatus>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TodoItem {
@@ -33,11 +52,14 @@ pub struct TodoSummary {
     pub next_todo: Option<TodoItem>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppSettings {
     pub auto_rollover_overdue: bool,
     pub reminder_sound_enabled: bool,
     pub global_shortcut: String,
+    pub blur_opacity: u8,
+    pub expand_mode: String,
+    pub theme: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,13 +101,229 @@ pub fn parse_remind_datetime(raw: &str) -> Option<NaiveDateTime> {
     None
 }
 
-pub fn init_db(db_path: &Path) -> Result<DbState, String> {
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败: {e}"))?;
+fn verify_integrity(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA quick_check")
+        .map_err(|e| format!("数据库完整性校验准备失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("数据库完整性校验执行失败: {e}"))?;
+    for row in rows {
+        let result = row.map_err(|e| format!("解析数据库校验结果失败: {e}"))?;
+        if result.to_lowercase() != "ok" {
+            return Err(format!("数据库完整性异常: {result}"));
+        }
     }
+    Ok(())
+}
+
+fn open_and_verify(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| format!("打开数据库失败: {e}"))?;
+    verify_integrity(&conn)?;
     setup_schema(&conn)?;
-    Ok(DbState(Mutex::new(conn)))
+    Ok(conn)
+}
+
+fn list_backup_files(backup_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(backup_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|name| name.starts_with("todolist.backup.") && name.ends_with(".db"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    files.reverse();
+    files
+}
+
+fn prune_old_backups(backup_dir: &Path, max_keep: usize) {
+    let files = list_backup_files(backup_dir);
+    for stale in files.into_iter().skip(max_keep) {
+        let _ = fs::remove_file(stale);
+    }
+}
+
+fn format_backup_timestamp_from_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name
+        .strip_prefix("todolist.backup.")?
+        .strip_suffix(".db")?;
+    // Expected: YYYYMMDD-HHMMSS or YYYYMMDD-HHMMSS-mmm
+    if stem.len() >= 15 {
+        let y = &stem[0..4];
+        let m = &stem[4..6];
+        let d = &stem[6..8];
+        let hh = &stem[9..11];
+        let mm = &stem[11..13];
+        let ss = &stem[13..15];
+        return Some(format!("{y}-{m}-{d} {hh}:{mm}:{ss}"));
+    }
+    Some(stem.to_string())
+}
+
+fn backup_summary(backup_dir: &Path) -> (usize, Option<String>) {
+    let files = list_backup_files(backup_dir);
+    let last = files
+        .first()
+        .and_then(|p| format_backup_timestamp_from_name(p));
+    (files.len(), last)
+}
+
+pub fn create_backup(conn: &Connection, backup_dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(backup_dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
+    let stamp = Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+    let mut dest = backup_dir.join(format!("todolist.backup.{stamp}.db"));
+    let mut suffix = 1u32;
+    while dest.exists() {
+        dest = backup_dir.join(format!("todolist.backup.{stamp}-{suffix}.db"));
+        suffix += 1;
+    }
+    let dest_str = dest
+        .to_str()
+        .ok_or_else(|| "备份路径包含无效编码字符".to_string())?;
+    conn.execute("VACUUM INTO ?1", params![dest_str])
+        .map_err(|e| format!("创建数据库快照备份失败: {e}"))?;
+    prune_old_backups(backup_dir, MAX_BACKUPS);
+    Ok(dest)
+}
+
+fn maybe_daily_auto_backup(conn: &Connection, backup_dir: &Path) {
+    let today_prefix = format!("todolist.backup.{}-", Local::now().format("%Y%m%d"));
+    let has_today_backup = list_backup_files(backup_dir).iter().any(|path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map(|name| name.starts_with(&today_prefix))
+            .unwrap_or(false)
+    });
+    if !has_today_backup {
+        let _ = create_backup(conn, backup_dir);
+    }
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn move_file_safe(src: &Path, dst: &Path) {
+    if !src.exists() {
+        return;
+    }
+    if fs::rename(src, dst).is_err() {
+        if fs::copy(src, dst).is_ok() {
+            let _ = fs::remove_file(src);
+        }
+    }
+}
+
+fn quarantine_corrupt_db(db_path: &Path, backup_dir: &Path) -> Option<PathBuf> {
+    let _ = fs::create_dir_all(backup_dir);
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let quarantine_main = backup_dir.join(format!("todolist.corrupt.{stamp}.db"));
+    if db_path.exists() {
+        move_file_safe(db_path, &quarantine_main);
+    }
+    for ext in ["-wal", "-shm"] {
+        let side = sidecar_path(db_path, ext);
+        if side.exists() {
+            let dst = backup_dir.join(format!("todolist.corrupt.{stamp}.db{ext}"));
+            move_file_safe(&side, &dst);
+        }
+    }
+    quarantine_main.exists().then_some(quarantine_main)
+}
+
+pub fn init_db_with_protection(db_path: &Path) -> Result<(DbState, DbHealthStatus, PathBuf), String> {
+    let parent = db_path
+        .parent()
+        .ok_or_else(|| "无效的数据库路径".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let backup_dir = parent.join("backups");
+
+    match open_and_verify(db_path) {
+        Ok(conn) => {
+            maybe_daily_auto_backup(&conn, &backup_dir);
+            let (backup_count, last_backup_at) = backup_summary(&backup_dir);
+            let status = DbHealthStatus {
+                recovered: false,
+                recovery_notice: None,
+                backup_count,
+                last_backup_at,
+                backup_dir: backup_dir.to_string_lossy().to_string(),
+            };
+            Ok((DbState(Mutex::new(conn)), status, backup_dir))
+        }
+        Err(original_err) => {
+            let _ = quarantine_corrupt_db(db_path, &backup_dir);
+
+            let mut restored_conn: Option<Connection> = None;
+            let mut restored_from: Option<String> = None;
+
+            for candidate in list_backup_files(&backup_dir) {
+                if let Ok(check_conn) = open_and_verify(&candidate) {
+                    drop(check_conn);
+                    if fs::copy(&candidate, db_path).is_ok() {
+                        if let Ok(conn) = open_and_verify(db_path) {
+                            restored_from = format_backup_timestamp_from_name(&candidate);
+                            restored_conn = Some(conn);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let (conn, notice) = match restored_conn {
+                Some(conn) => {
+                    let from_label = restored_from.unwrap_or_else(|| "最近快照".to_string());
+                    (
+                        conn,
+                        format!(
+                            "检测到数据库异常，已隔离损坏文件并自动从 {from_label} 备份恢复"
+                        ),
+                    )
+                }
+                None => {
+                    let _ = fs::remove_file(db_path);
+                    let _ = fs::remove_file(sidecar_path(db_path, "-wal"));
+                    let _ = fs::remove_file(sidecar_path(db_path, "-shm"));
+                    let conn = open_and_verify(db_path)
+                        .map_err(|e| format!("数据库重建失败（原错误: {original_err}）: {e}"))?;
+                    (
+                        conn,
+                        "检测到数据库异常，已隔离损坏文件至 backups 目录并自动重建数据库"
+                            .to_string(),
+                    )
+                }
+            };
+
+            let (backup_count, last_backup_at) = backup_summary(&backup_dir);
+            let status = DbHealthStatus {
+                recovered: true,
+                recovery_notice: Some(notice),
+                backup_count,
+                last_backup_at,
+                backup_dir: backup_dir.to_string_lossy().to_string(),
+            };
+            Ok((DbState(Mutex::new(conn)), status, backup_dir))
+        }
+    }
+}
+
+pub fn refresh_backup_status(backup_dir: &Path, status: &mut DbHealthStatus) {
+    let (backup_count, last_backup_at) = backup_summary(backup_dir);
+    status.backup_count = backup_count;
+    status.last_backup_at = last_backup_at;
+    status.backup_dir = backup_dir.to_string_lossy().to_string();
 }
 
 #[cfg(test)]
@@ -140,10 +378,14 @@ fn setup_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("创建提醒索引失败: {e}"))?;
 
     let now = now_iso();
+    let default_opacity = DEFAULT_BLUR_OPACITY.to_string();
     for (key, value) in [
         ("auto_rollover_overdue", "true"),
         ("reminder_sound_enabled", "true"),
         ("global_shortcut", DEFAULT_GLOBAL_SHORTCUT),
+        ("blur_opacity", default_opacity.as_str()),
+        ("expand_mode", DEFAULT_EXPAND_MODE),
+        ("theme", DEFAULT_THEME),
     ] {
         conn.execute(
             "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
@@ -514,20 +756,58 @@ pub fn get_settings(conn: &Connection) -> Result<AppSettings, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_GLOBAL_SHORTCUT.to_string());
 
+    let blur_opacity = map
+        .get("blur_opacity")
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(|v| v.clamp(45, 100))
+        .unwrap_or(DEFAULT_BLUR_OPACITY);
+
+    let expand_mode = match map.get("expand_mode").map(|s| s.trim()) {
+        Some("click") => "click".to_string(),
+        _ => DEFAULT_EXPAND_MODE.to_string(),
+    };
+
+    let theme = match map.get("theme").map(|s| s.trim()) {
+        Some("midnight") => "midnight".to_string(),
+        Some("light") => "light".to_string(),
+        _ => DEFAULT_THEME.to_string(),
+    };
+
     Ok(AppSettings {
         auto_rollover_overdue: parse_bool("auto_rollover_overdue", true),
         reminder_sound_enabled: parse_bool("reminder_sound_enabled", true),
         global_shortcut,
+        blur_opacity,
+        expand_mode,
+        theme,
     })
 }
 
 pub fn update_setting(conn: &Connection, key: &str, value: &str) -> Result<AppSettings, String> {
+    let normalized = match key {
+        "blur_opacity" => value
+            .trim()
+            .parse::<u8>()
+            .unwrap_or(DEFAULT_BLUR_OPACITY)
+            .clamp(45, 100)
+            .to_string(),
+        "expand_mode" => match value.trim() {
+            "click" => "click".to_string(),
+            _ => DEFAULT_EXPAND_MODE.to_string(),
+        },
+        "theme" => match value.trim() {
+            "midnight" => "midnight".to_string(),
+            "light" => "light".to_string(),
+            _ => DEFAULT_THEME.to_string(),
+        },
+        _ => value.to_string(),
+    };
     let now = now_iso();
     conn.execute(
         "INSERT INTO app_settings (key, value, updated_at)
          VALUES (?1, ?2, ?3)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-        params![key, value, now],
+        params![key, normalized, now],
     )
     .map_err(|e| format!("保存设置失败: {e}"))?;
 
@@ -734,5 +1014,154 @@ mod tests {
         assert!(snoozed.reminded_at.is_none());
         assert!(snoozed.remind_at.is_some());
         assert_eq!(list_pending_reminder_todos(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_phase4_settings_normalization_and_persistence() {
+        let db = init_in_memory().expect("init");
+        let conn = db.0.lock().unwrap();
+
+        let defaults = get_settings(&conn).expect("defaults");
+        assert_eq!(defaults.blur_opacity, DEFAULT_BLUR_OPACITY);
+        assert_eq!(defaults.expand_mode, "hover");
+        assert_eq!(defaults.theme, "slate");
+
+        let clamped_low = update_setting(&conn, "blur_opacity", "10").expect("low");
+        assert_eq!(clamped_low.blur_opacity, 45);
+
+        let clamped_high = update_setting(&conn, "blur_opacity", "180").expect("high");
+        assert_eq!(clamped_high.blur_opacity, 100);
+
+        let click_mode = update_setting(&conn, "expand_mode", "click").expect("click");
+        assert_eq!(click_mode.expand_mode, "click");
+
+        let invalid_mode = update_setting(&conn, "expand_mode", "unknown").expect("fallback");
+        assert_eq!(invalid_mode.expand_mode, "hover");
+
+        let light_theme = update_setting(&conn, "theme", "light").expect("light");
+        assert_eq!(light_theme.theme, "light");
+
+        let midnight_theme = update_setting(&conn, "theme", "midnight").expect("midnight");
+        assert_eq!(midnight_theme.theme, "midnight");
+    }
+
+    #[test]
+    fn test_corrupt_db_quarantine_and_auto_restore_from_backup() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "todolist-db-protect-{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let db_path = base_dir.join("todolist.db");
+
+        // 1. Create healthy DB with a record and take a manual backup.
+        {
+            let (db, status, backup_dir) =
+                init_db_with_protection(&db_path).expect("initial healthy db");
+            assert!(!status.recovered);
+            let conn = db.0.lock().unwrap();
+            create_todo(
+                &conn,
+                CreateTodoPayload {
+                    title: "重要备份验证任务".to_string(),
+                    scheduled_date: "2026-12-17".to_string(),
+                    remind_at: None,
+                    priority: Some(2),
+                },
+            )
+            .expect("create todo");
+            create_backup(&conn, &backup_dir).expect("manual backup");
+            // Create extra backups to verify pruning caps count at MAX_BACKUPS.
+            for _ in 0..6 {
+                create_backup(&conn, &backup_dir).expect("extra backup");
+            }
+            assert_eq!(list_backup_files(&backup_dir).len(), MAX_BACKUPS);
+        }
+
+        // 2. Corrupt the live DB file with invalid bytes.
+        fs::write(&db_path, b"NOT A VALID SQLITE DATABASE FILE CORRUPTED!!!").expect("corrupt");
+
+        // 3. Re-initialize: should quarantine corrupt DB and restore the saved todo from backup.
+        {
+            let (db, status, backup_dir) =
+                init_db_with_protection(&db_path).expect("recover from backup");
+            assert!(status.recovered);
+            assert!(status.recovery_notice.is_some());
+            let conn = db.0.lock().unwrap();
+            let list = list_todos_by_date(&conn, "2026-12-17").expect("list restored");
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].title, "重要备份验证任务");
+
+            let has_quarantine = fs::read_dir(&backup_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .map(|n| n.starts_with("todolist.corrupt."))
+                        .unwrap_or(false)
+                });
+            assert!(has_quarantine);
+        }
+
+        // 4. Corrupt DB with NO backups available -> should rebuild cleanly without crashing.
+        let clean_dir = base_dir.join("no-backup");
+        let clean_db = clean_dir.join("todolist.db");
+        fs::create_dir_all(&clean_dir).unwrap();
+        fs::write(&clean_db, b"BROKEN_HEADER_BYTES").unwrap();
+        {
+            let (db, status, _) =
+                init_db_with_protection(&clean_db).expect("rebuild empty db");
+            assert!(status.recovered);
+            let conn = db.0.lock().unwrap();
+            assert!(list_todos_by_date(&conn, "2026-12-17").unwrap().is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_bulk_stress_500_todos_and_long_titles() {
+        let db = init_in_memory().expect("init");
+        let conn = db.0.lock().unwrap();
+        let long_title = "超长待办标题测试_".repeat(25);
+
+        for i in 0..500 {
+            let date = if i < 200 {
+                "2026-12-16"
+            } else if i < 400 {
+                "2026-12-17"
+            } else {
+                "2026-12-19"
+            };
+            create_todo(
+                &conn,
+                CreateTodoPayload {
+                    title: format!("#{i} {long_title}"),
+                    scheduled_date: date.to_string(),
+                    remind_at: if i % 5 == 0 {
+                        Some(format!("{date}T10:{:02}", i % 60))
+                    } else {
+                        None
+                    },
+                    priority: Some(i % 3),
+                },
+            )
+            .expect("bulk create");
+        }
+
+        let moved = rollover_overdue_todos(&conn, "2026-12-17").expect("rollover");
+        assert_eq!(moved, 200);
+
+        let today = list_todos_by_date(&conn, "2026-12-17").expect("list 400 today");
+        assert_eq!(today.len(), 400);
+        assert!(today[0].title.len() > 200);
+
+        let future = list_future_todos(&conn, "2026-12-17").expect("list 100 future");
+        assert_eq!(future.len(), 100);
+
+        let summary = get_todo_summary(&conn, "2026-12-17").expect("summary");
+        assert_eq!(summary.total, 400);
+        assert_eq!(summary.pending, 400);
+        assert!(summary.next_todo.is_some());
     }
 }

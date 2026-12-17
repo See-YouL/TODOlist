@@ -148,7 +148,8 @@ pub fn run() {
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
             let db_path = app_data_dir.join("todolist.db");
-            let db_state = db::init_db(&db_path).map_err(std::io::Error::other)?;
+            let (db_state, db_health, backup_dir) =
+                db::init_db_with_protection(&db_path).map_err(std::io::Error::other)?;
 
             let mut configured_shortcut = db::DEFAULT_GLOBAL_SHORTCUT.to_string();
             {
@@ -164,6 +165,10 @@ pub fn run() {
             }
 
             app.manage(db_state);
+            app.manage(db::DbHealthState {
+                backup_dir,
+                status: Mutex::new(db_health),
+            });
 
             let reminder_state = reminder::start(app.handle().clone());
             app.manage(reminder_state);
@@ -294,6 +299,8 @@ pub fn run() {
             commands::shortcut_update,
             commands::window_set_always_on_top,
             commands::window_reset_center,
+            commands::db_health_get,
+            commands::db_backup_now,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

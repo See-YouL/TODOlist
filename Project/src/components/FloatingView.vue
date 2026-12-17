@@ -5,8 +5,11 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppSettings,
+  DbHealthStatus,
+  ExpandMode,
   ReminderTriggeredEvent,
   ShortcutStatus,
+  ThemeMode,
   TodoItem,
   TodoSummary,
 } from "../types/todo";
@@ -15,6 +18,8 @@ import {
   autostartGet,
   autostartSet,
   combineRemindAt,
+  dbBackupNow,
+  dbHealthGet,
   extractTimeFromRemindAt,
   formatDisplayDate,
   getTodayDateString,
@@ -48,11 +53,22 @@ const autostartEnabled = ref(false);
 const activeTab = ref<ActiveTab>("today");
 const todayStr = ref(getTodayDateString());
 const showSettings = ref(false);
+const windowFocused = ref(typeof document !== "undefined" ? document.hasFocus() : true);
+const isHovered = ref(false);
+
 const settings = ref<AppSettings>({
   auto_rollover_overdue: true,
   reminder_sound_enabled: true,
   global_shortcut: "Alt+Space",
+  blur_opacity: 78,
+  expand_mode: "hover",
+  theme: "slate",
 });
+const blurOpacityDraft = ref(78);
+const dbHealth = ref<DbHealthStatus | null>(null);
+const recoveryBannerText = ref<string | null>(null);
+const backingUp = ref(false);
+
 const shortcutStatus = ref<ShortcutStatus>({
   shortcut: "Alt+Space",
   registered: false,
@@ -60,6 +76,11 @@ const shortcutStatus = ref<ShortcutStatus>({
 });
 const shortcutDraft = ref("Alt+Space");
 const shortcutPresets = ["Alt+Space", "Alt+Shift+Space", "Ctrl+Alt+T"];
+const themeOptions: { value: ThemeMode; label: string; swatch: string }[] = [
+  { value: "slate", label: "深空石板", swatch: "bg-slate-800 border-emerald-400/70" },
+  { value: "midnight", label: "午夜极光", swatch: "bg-[#090c18] border-indigo-400/80" },
+  { value: "light", label: "浅色磨砂", swatch: "bg-slate-100 border-slate-400" },
+];
 
 const quickInputRef = ref<HTMLInputElement | null>(null);
 const activeReminders = ref<ReminderTriggeredEvent[]>([]);
@@ -106,9 +127,66 @@ const grips = {
   sw: "left-0 bottom-0 size-4 cursor-sw-resize",
   se: "right-0 bottom-0 size-4 cursor-se-resize",
 };
-const { bar, enter, leave, expand, press, move, finish } = useDock(computed(() =>
-  showSettings.value || showCreateOptions.value || editingId.value !== null
-));
+
+const { bar, isDocked, enter, leave, expand, collapse, press, move, finish } = useDock(
+  computed(() => showSettings.value || showCreateOptions.value || editingId.value !== null),
+  computed(() => settings.value.expand_mode)
+);
+
+const isLight = computed(() => settings.value.theme === "light");
+const isMidnight = computed(() => settings.value.theme === "midnight");
+
+const panelOpacity = computed(() => {
+  const keepOpaque =
+    windowFocused.value ||
+    isHovered.value ||
+    showSettings.value ||
+    showCreateOptions.value ||
+    editingId.value !== null ||
+    activeReminders.value.length > 0;
+  if (keepOpaque) return 1;
+  return Math.max(0.45, Math.min(1, blurOpacityDraft.value / 100));
+});
+
+const shellThemeClass = computed(() => {
+  if (isLight.value) {
+    return "border-slate-300/90 bg-slate-50/94 text-slate-800 shadow-xl";
+  }
+  if (isMidnight.value) {
+    return "border-indigo-400/25 bg-[#090c18]/94 text-slate-100 shadow-2xl";
+  }
+  return "border-white/15 bg-slate-900/92 text-slate-100 shadow-2xl";
+});
+
+const dividerClass = computed(() =>
+  isLight.value ? "border-slate-200/90" : "border-white/10"
+);
+
+const settingsSurfaceClass = computed(() => {
+  if (isLight.value) return "bg-white/95 text-slate-700";
+  if (isMidnight.value) return "bg-[#0f1426]/95 text-slate-200";
+  return "bg-slate-800/95 text-slate-200";
+});
+
+const inputBoxClass = computed(() => {
+  if (isLight.value) {
+    return "border-slate-300/90 bg-white text-slate-800 placeholder-slate-400";
+  }
+  if (isMidnight.value) {
+    return "border-indigo-300/20 bg-[#0d1224] text-slate-100 placeholder-slate-400";
+  }
+  return "border-white/10 bg-slate-900 text-slate-100 placeholder-slate-400";
+});
+
+const itemCardClass = computed(() => {
+  if (isLight.value) {
+    return "border-slate-200/90 bg-white/85 hover:border-slate-300 hover:bg-white";
+  }
+  if (isMidnight.value) {
+    return "border-indigo-300/12 bg-indigo-950/35 hover:border-indigo-300/25 hover:bg-indigo-950/55";
+  }
+  return "border-white/8 bg-white/5 hover:border-white/15 hover:bg-white/8";
+});
 
 const priorityOptions = [
   { value: 0, label: "普通", dotClass: "bg-slate-400" },
@@ -149,7 +227,7 @@ function showNotice(text: string) {
   noticeTimer = window.setTimeout(() => {
     noticeText.value = "";
     noticeTimer = null;
-  }, 2600);
+  }, 2800);
 }
 
 async function refreshAll() {
@@ -213,7 +291,22 @@ function scheduleMidnightRefresh() {
 }
 
 function handleWindowFocus() {
+  windowFocused.value = true;
   void checkAndHandleDayChange(false);
+}
+
+function handleWindowBlur() {
+  windowFocused.value = false;
+}
+
+function handleMouseEnter() {
+  isHovered.value = true;
+  enter();
+}
+
+function handleMouseLeave() {
+  isHovered.value = false;
+  leave();
 }
 
 function playReminderChime() {
@@ -313,13 +406,18 @@ onMounted(async () => {
 
   try {
     settings.value = await settingsGet();
+    blurOpacityDraft.value = settings.value.blur_opacity;
     shortcutDraft.value = settings.value.global_shortcut;
   } catch {
     settings.value = {
       auto_rollover_overdue: true,
       reminder_sound_enabled: true,
       global_shortcut: "Alt+Space",
+      blur_opacity: 78,
+      expand_mode: "hover",
+      theme: "slate",
     };
+    blurOpacityDraft.value = 78;
   }
 
   try {
@@ -338,6 +436,15 @@ onMounted(async () => {
       registered: false,
       error: null,
     };
+  }
+
+  try {
+    dbHealth.value = await dbHealthGet();
+    if (dbHealth.value.recovered && dbHealth.value.recovery_notice) {
+      recoveryBannerText.value = dbHealth.value.recovery_notice;
+    }
+  } catch {
+    // 忽略备份状态查询失败
   }
 
   eventUnlisteners.push(
@@ -367,10 +474,12 @@ onMounted(async () => {
   await checkAndHandleDayChange(true);
   scheduleMidnightRefresh();
   window.addEventListener("focus", handleWindowFocus);
+  window.addEventListener("blur", handleWindowBlur);
 });
 
 onUnmounted(() => {
   window.removeEventListener("focus", handleWindowFocus);
+  window.removeEventListener("blur", handleWindowBlur);
   for (const unlisten of eventUnlisteners) {
     unlisten();
   }
@@ -412,6 +521,55 @@ async function toggleReminderSound() {
     showNotice(nextVal ? "已开启提醒提示音" : "已关闭提醒提示音");
   } catch (err) {
     showNotice(`保存设置失败：${String(err)}`);
+  }
+}
+
+async function commitBlurOpacity() {
+  const clamped = Math.max(45, Math.min(100, Math.round(blurOpacityDraft.value)));
+  blurOpacityDraft.value = clamped;
+  try {
+    settings.value = await settingsUpdate("blur_opacity", String(clamped));
+    showNotice(`失焦透明度已设为 ${clamped}%`);
+  } catch (err) {
+    showNotice(`保存透明度失败：${String(err)}`);
+  }
+}
+
+async function setExpandMode(mode: ExpandMode) {
+  if (settings.value.expand_mode === mode) return;
+  try {
+    settings.value = await settingsUpdate("expand_mode", mode);
+    showNotice(
+      mode === "hover"
+        ? "已切换为悬停展开吸附条"
+        : "已切换为点击展开吸附条（失焦自动收起）"
+    );
+  } catch (err) {
+    showNotice(`保存展开方式失败：${String(err)}`);
+  }
+}
+
+async function setThemeMode(theme: ThemeMode) {
+  if (settings.value.theme === theme) return;
+  try {
+    settings.value = await settingsUpdate("theme", theme);
+    const label = themeOptions.find((t) => t.value === theme)?.label ?? theme;
+    showNotice(`已切换主题：${label}`);
+  } catch (err) {
+    showNotice(`保存主题失败：${String(err)}`);
+  }
+}
+
+async function handleBackupNow() {
+  if (backingUp.value) return;
+  backingUp.value = true;
+  try {
+    dbHealth.value = await dbBackupNow();
+    showNotice(`数据库备份成功（共保留 ${dbHealth.value.backup_count} 份快照）`);
+  } catch (err) {
+    showNotice(`数据库备份失败：${String(err)}`);
+  } finally {
+    backingUp.value = false;
   }
 }
 
@@ -462,7 +620,7 @@ async function quitApp() {
 }
 
 function showDockHelp() {
-  showNotice("拖动标题栏贴边，拖动四边或四角调整大小");
+  showNotice("拖动标题栏贴边吸附，拖动四边或四角调整大小");
 }
 
 async function toggleAutoRollover() {
@@ -599,10 +757,20 @@ async function handleDeleteTodo(id: number) {
 
 function priorityBadge(priority: number): { label: string; cls: string } | null {
   if (priority === 2) {
-    return { label: "紧急", cls: "bg-rose-500/20 text-rose-300 border-rose-400/30" };
+    return {
+      label: "紧急",
+      cls: isLight.value
+        ? "bg-rose-100 text-rose-700 border-rose-300"
+        : "bg-rose-500/20 text-rose-300 border-rose-400/30",
+    };
   }
   if (priority === 1) {
-    return { label: "重要", cls: "bg-amber-500/20 text-amber-300 border-amber-400/30" };
+    return {
+      label: "重要",
+      cls: isLight.value
+        ? "bg-amber-100 text-amber-800 border-amber-300"
+        : "bg-amber-500/20 text-amber-300 border-amber-400/30",
+    };
   }
   return null;
 }
@@ -610,30 +778,49 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
 
 <template>
   <div
-    class="relative h-screen w-screen bg-transparent" :class="{ 'p-2': !bar }"
-    @mouseenter="enter" @mouseleave="leave"
-    @pointerdown="press" @pointermove="move" @pointerup="finish"
-    @pointercancel="finish" @lostpointercapture="finish"
+    :data-theme="settings.theme"
+    class="relative h-screen w-screen bg-transparent"
+    :class="{ 'p-2': !bar }"
+    @mouseenter="handleMouseEnter"
+    @mouseleave="handleMouseLeave"
+    @pointerdown="press"
+    @pointermove="move"
+    @pointerup="finish"
+    @pointercancel="finish"
+    @lostpointercapture="finish"
   >
     <template v-if="!bar">
-      <div v-for="(classes, direction) in grips" :key="direction"
-        :data-grip="direction" aria-hidden="true"
-        class="absolute z-50 touch-none" :class="classes" />
+      <div
+        v-for="(classes, direction) in grips"
+        :key="direction"
+        :data-grip="direction"
+        aria-hidden="true"
+        class="absolute z-50 touch-none"
+        :class="classes"
+      />
     </template>
+
     <DockedBarView
       v-if="bar"
       :edge="bar"
       :summary="summary"
       :alert-reminder="activeReminders[0] ?? null"
+      :theme="settings.theme"
+      :opacity="panelOpacity"
       @expand="expand"
     />
-    <div v-show="!bar"
-      class="relative flex h-full w-full flex-col overflow-hidden rounded-2xl border border-white/15 bg-slate-900/92 text-slate-100 shadow-2xl backdrop-blur-md"
+
+    <div
+      v-show="!bar"
+      :style="{ opacity: panelOpacity }"
+      class="relative flex h-full w-full flex-col overflow-hidden rounded-2xl border backdrop-blur-md transition-[opacity,background-color,border-color] duration-200"
+      :class="shellThemeClass"
     >
       <!-- 顶部极简栏（支持拖拽） -->
       <header
         data-grip="drag"
-        class="flex h-11 touch-none cursor-grab active:cursor-grabbing shrink-0 items-center justify-between border-b border-white/10 px-2.5"
+        class="flex h-11 shrink-0 touch-none cursor-grab items-center justify-between border-b px-2.5 active:cursor-grabbing"
+        :class="dividerClass"
       >
         <div class="flex items-center gap-1">
           <button
@@ -641,18 +828,26 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
             class="flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors"
             :class="
               activeTab === 'today'
-                ? 'bg-emerald-500/20 text-emerald-300'
-                : 'text-slate-400 hover:bg-white/10 hover:text-slate-200'
+                ? isLight
+                  ? 'bg-emerald-500/15 text-emerald-700'
+                  : 'bg-emerald-500/20 text-emerald-300'
+                : isLight
+                  ? 'text-slate-500 hover:bg-slate-200/70 hover:text-slate-800'
+                  : 'text-slate-400 hover:bg-white/10 hover:text-slate-200'
             "
             @click="activeTab = 'today'"
           >
             <span>今日</span>
             <span
-              class="rounded-full px-1.5 py-0.2 text-[10px]"
+              class="rounded-full px-1.5 py-0.2 text-[10px] tabular-nums"
               :class="
                 activeTab === 'today'
-                  ? 'bg-emerald-400/20 text-emerald-200'
-                  : 'bg-white/10 text-slate-300'
+                  ? isLight
+                    ? 'bg-emerald-500/20 text-emerald-800'
+                    : 'bg-emerald-400/20 text-emerald-200'
+                  : isLight
+                    ? 'bg-slate-200 text-slate-600'
+                    : 'bg-white/10 text-slate-300'
               "
             >
               {{ summary.completed }}/{{ summary.total }}
@@ -664,19 +859,27 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
             class="flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors"
             :class="
               activeTab === 'future'
-                ? 'bg-sky-500/20 text-sky-300'
-                : 'text-slate-400 hover:bg-white/10 hover:text-slate-200'
+                ? isLight
+                  ? 'bg-sky-500/15 text-sky-700'
+                  : 'bg-sky-500/20 text-sky-300'
+                : isLight
+                  ? 'text-slate-500 hover:bg-slate-200/70 hover:text-slate-800'
+                  : 'text-slate-400 hover:bg-white/10 hover:text-slate-200'
             "
             @click="activeTab = 'future'"
           >
             <span>未来</span>
             <span
               v-if="futureTodos.length > 0"
-              class="rounded-full px-1.5 py-0.2 text-[10px]"
+              class="rounded-full px-1.5 py-0.2 text-[10px] tabular-nums"
               :class="
                 activeTab === 'future'
-                  ? 'bg-sky-400/20 text-sky-200'
-                  : 'bg-white/10 text-slate-300'
+                  ? isLight
+                    ? 'bg-sky-500/20 text-sky-800'
+                    : 'bg-sky-400/20 text-sky-200'
+                  : isLight
+                    ? 'bg-slate-200 text-slate-600'
+                    : 'bg-white/10 text-slate-300'
               "
             >
               {{ futureTodos.length }}
@@ -686,13 +889,43 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
 
         <div class="flex items-center gap-0.5">
           <button
+            v-if="isDocked"
+            type="button"
+            title="收起至屏幕边缘"
+            class="flex h-7 w-7 items-center justify-center rounded-lg text-xs transition-colors"
+            :class="
+              isLight
+                ? 'text-emerald-700 hover:bg-emerald-500/15'
+                : 'text-emerald-300 hover:bg-emerald-500/20'
+            "
+            @click="collapse"
+          >
+            <svg
+              class="h-3.5 w-3.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <path d="M4 14h6v6" />
+              <path d="M20 10h-6V4" />
+              <path d="M14 10 21 3" />
+              <path d="M3 21l7-7" />
+            </svg>
+          </button>
+
+          <button
             type="button"
             :title="alwaysOnTop ? '取消置顶' : '窗口置顶'"
             class="flex h-7 w-7 items-center justify-center rounded-lg text-xs transition-colors"
             :class="
               alwaysOnTop
-                ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
-                : 'text-slate-400 hover:bg-white/10 hover:text-slate-200'
+                ? isLight
+                  ? 'bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25'
+                  : 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                : isLight
+                  ? 'text-slate-500 hover:bg-slate-200/70 hover:text-slate-800'
+                  : 'text-slate-400 hover:bg-white/10 hover:text-slate-200'
             "
             @click="toggleAlwaysOnTop"
           >
@@ -706,7 +939,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
           <button
             type="button"
             title="拖动与缩放说明"
-            class="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-white/10 hover:text-slate-100"
+            class="flex h-7 w-7 items-center justify-center rounded-lg transition-colors"
+            :class="
+              isLight
+                ? 'text-slate-500 hover:bg-slate-200/70 hover:text-slate-800'
+                : 'text-slate-400 hover:bg-white/10 hover:text-slate-100'
+            "
             @click="showDockHelp"
           >
             <svg
@@ -727,8 +965,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
             class="flex h-7 w-7 items-center justify-center rounded-lg transition-colors"
             :class="
               showSettings
-                ? 'bg-white/15 text-white'
-                : 'text-slate-400 hover:bg-white/10 hover:text-slate-100'
+                ? isLight
+                  ? 'bg-slate-200 text-slate-900'
+                  : 'bg-white/15 text-white'
+                : isLight
+                  ? 'text-slate-500 hover:bg-slate-200/70 hover:text-slate-800'
+                  : 'text-slate-400 hover:bg-white/10 hover:text-slate-100'
             "
             @click="showSettings = !showSettings"
           >
@@ -749,7 +991,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
           <button
             type="button"
             title="隐藏到系统托盘"
-            class="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-white/10 hover:text-slate-100"
+            class="flex h-7 w-7 items-center justify-center rounded-lg transition-colors"
+            :class="
+              isLight
+                ? 'text-slate-500 hover:bg-slate-200/70 hover:text-slate-800'
+                : 'text-slate-400 hover:bg-white/10 hover:text-slate-100'
+            "
             @click="hideToTray"
           >
             &minus;
@@ -758,7 +1005,8 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
           <button
             type="button"
             title="退出应用"
-            class="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-rose-500/20 hover:text-rose-300"
+            class="flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-rose-500/20 hover:text-rose-400"
+            :class="isLight ? 'text-slate-500' : 'text-slate-400'"
             @click="quitApp"
           >
             &times;
@@ -766,15 +1014,140 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
         </div>
       </header>
 
+      <!-- 数据库容灾恢复提示 -->
+      <div
+        v-if="recoveryBannerText"
+        class="flex shrink-0 items-start justify-between gap-2 border-b px-3 py-2 text-[11px]"
+        :class="
+          isLight
+            ? 'border-sky-200 bg-sky-50 text-sky-900'
+            : 'border-sky-400/25 bg-sky-500/15 text-sky-100'
+        "
+      >
+        <p class="leading-snug">{{ recoveryBannerText }}</p>
+        <button
+          type="button"
+          class="shrink-0 rounded px-1 hover:bg-black/10"
+          @click="recoveryBannerText = null"
+        >
+          &times;
+        </button>
+      </div>
+
       <!-- 设置面板 -->
       <div
         v-if="showSettings"
-        class="todo-scroll max-h-72 space-y-2.5 overflow-y-auto border-b border-white/10 bg-slate-800/95 px-3 py-2.5 text-xs"
+        class="todo-scroll max-h-80 space-y-2.5 overflow-y-auto border-b px-3 py-2.5 text-xs"
+        :class="[dividerClass, settingsSurfaceClass]"
       >
-        <div class="flex items-center justify-between gap-2">
+        <!-- 失焦透明度调节 -->
+        <div class="space-y-1">
+          <div class="flex items-center justify-between">
+            <div>
+              <p class="font-medium">失焦透明度</p>
+              <p class="text-[11px]" :class="isLight ? 'text-slate-500' : 'text-slate-400'">
+                窗口失去焦点且未悬停时自动淡化
+              </p>
+            </div>
+            <span class="rounded px-1.5 py-0.5 text-[11px] font-medium tabular-nums" :class="isLight ? 'bg-slate-200 text-slate-700' : 'bg-white/10 text-slate-200'">
+              {{ blurOpacityDraft }}%
+            </span>
+          </div>
+          <input
+            v-model.number="blurOpacityDraft"
+            type="range"
+            min="45"
+            max="100"
+            step="5"
+            class="opacity-slider h-1.5 w-full"
+            @change="commitBlurOpacity"
+          />
+        </div>
+
+        <!-- 吸附展开方式 -->
+        <div class="space-y-1.5 border-t pt-2" :class="dividerClass">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <p class="font-medium">边缘吸附展开方式</p>
+              <p class="text-[11px]" :class="isLight ? 'text-slate-500' : 'text-slate-400'">
+                {{
+                  settings.expand_mode === "hover"
+                    ? "鼠标移入延迟展开，移出后自动收起"
+                    : "仅点击吸附条展开，失焦或点收起键缩回"
+                }}
+              </p>
+            </div>
+          </div>
+          <div
+            class="grid grid-cols-2 gap-1 rounded-lg p-0.5 text-[11px]"
+            :class="isLight ? 'bg-slate-200/80' : 'bg-black/25'"
+          >
+            <button
+              type="button"
+              class="rounded-md py-1 font-medium transition-colors"
+              :class="
+                settings.expand_mode === 'hover'
+                  ? isLight
+                    ? 'bg-white text-emerald-700 shadow-xs'
+                    : 'bg-emerald-500/25 text-emerald-200'
+                  : isLight
+                    ? 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-400 hover:text-slate-200'
+              "
+              @click="setExpandMode('hover')"
+            >
+              悬停展开
+            </button>
+            <button
+              type="button"
+              class="rounded-md py-1 font-medium transition-colors"
+              :class="
+                settings.expand_mode === 'click'
+                  ? isLight
+                    ? 'bg-white text-emerald-700 shadow-xs'
+                    : 'bg-emerald-500/25 text-emerald-200'
+                  : isLight
+                    ? 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-400 hover:text-slate-200'
+              "
+              @click="setExpandMode('click')"
+            >
+              点击展开
+            </button>
+          </div>
+        </div>
+
+        <!-- 主题微调 -->
+        <div class="space-y-1.5 border-t pt-2" :class="dividerClass">
+          <p class="font-medium">界面主题</p>
+          <div class="grid grid-cols-3 gap-1.5 text-[11px]">
+            <button
+              v-for="opt in themeOptions"
+              :key="opt.value"
+              type="button"
+              class="flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1 transition-colors"
+              :class="
+                settings.theme === opt.value
+                  ? isLight
+                    ? 'border-emerald-500 bg-emerald-50 text-emerald-800 font-medium'
+                    : 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200 font-medium'
+                  : isLight
+                    ? 'border-slate-200 bg-slate-100/70 text-slate-600 hover:bg-slate-200/70'
+                    : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+              "
+              @click="setThemeMode(opt.value)"
+            >
+              <span class="size-2.5 shrink-0 rounded-full border" :class="opt.swatch" />
+              <span class="truncate">{{ opt.label }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 昨日未完成自动顺延 -->
+        <div class="flex items-center justify-between gap-2 border-t pt-2" :class="dividerClass">
           <div>
-            <p class="font-medium text-slate-100">昨日未完成自动顺延</p>
-            <p class="text-[11px] text-slate-400">
+            <p class="font-medium">昨日未完成自动顺延</p>
+            <p class="text-[11px]" :class="isLight ? 'text-slate-500' : 'text-slate-400'">
               启动或跨天零点时自动移至今日清单
             </p>
           </div>
@@ -782,7 +1155,11 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
             type="button"
             class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors"
             :class="
-              settings.auto_rollover_overdue ? 'bg-emerald-500' : 'bg-slate-600'
+              settings.auto_rollover_overdue
+                ? 'bg-emerald-500'
+                : isLight
+                  ? 'bg-slate-300'
+                  : 'bg-slate-600'
             "
             @click="toggleAutoRollover"
           >
@@ -797,17 +1174,24 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
           </button>
         </div>
 
-        <div class="flex items-center justify-between border-t border-white/10 pt-2">
+        <!-- 开机自启 -->
+        <div class="flex items-center justify-between border-t pt-2" :class="dividerClass">
           <div>
-            <p class="font-medium text-slate-100">开机自启</p>
-            <p class="text-[11px] text-slate-400">
+            <p class="font-medium">开机自启</p>
+            <p class="text-[11px]" :class="isLight ? 'text-slate-500' : 'text-slate-400'">
               随 Windows 登录自动后台启动（与托盘同步）
             </p>
           </div>
           <button
             type="button"
             class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors"
-            :class="autostartEnabled ? 'bg-emerald-500' : 'bg-slate-600'"
+            :class="
+              autostartEnabled
+                ? 'bg-emerald-500'
+                : isLight
+                  ? 'bg-slate-300'
+                  : 'bg-slate-600'
+            "
             @click="toggleAutostart"
           >
             <span
@@ -817,10 +1201,11 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
           </button>
         </div>
 
-        <div class="flex items-center justify-between border-t border-white/10 pt-2">
+        <!-- 提醒提示音 -->
+        <div class="flex items-center justify-between border-t pt-2" :class="dividerClass">
           <div>
-            <p class="font-medium text-slate-100">提醒提示音</p>
-            <p class="text-[11px] text-slate-400">
+            <p class="font-medium">提醒提示音</p>
+            <p class="text-[11px]" :class="isLight ? 'text-slate-500' : 'text-slate-400'">
               到点通知时播放轻提示音并高亮窗口
             </p>
           </div>
@@ -828,7 +1213,11 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
             type="button"
             class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors"
             :class="
-              settings.reminder_sound_enabled ? 'bg-emerald-500' : 'bg-slate-600'
+              settings.reminder_sound_enabled
+                ? 'bg-emerald-500'
+                : isLight
+                  ? 'bg-slate-300'
+                  : 'bg-slate-600'
             "
             @click="toggleReminderSound"
           >
@@ -843,15 +1232,20 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
           </button>
         </div>
 
-        <div class="space-y-1.5 border-t border-white/10 pt-2">
+        <!-- 全局呼出快捷键 -->
+        <div class="space-y-1.5 border-t pt-2" :class="dividerClass">
           <div class="flex items-center justify-between">
-            <p class="font-medium text-slate-100">全局呼出快捷键</p>
+            <p class="font-medium">全局呼出快捷键</p>
             <span
               class="rounded px-1.5 py-0.5 text-[10px]"
               :class="
                 shortcutStatus.registered
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : 'bg-amber-500/20 text-amber-300'
+                  ? isLight
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : 'bg-emerald-500/20 text-emerald-300'
+                  : isLight
+                    ? 'bg-amber-100 text-amber-800'
+                    : 'bg-amber-500/20 text-amber-300'
               "
             >
               {{ shortcutStatus.registered ? "已生效" : "未生效" }}
@@ -862,12 +1256,18 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
               v-model="shortcutDraft"
               type="text"
               placeholder="如 Alt+Space"
-              class="min-w-0 flex-1 rounded-md border border-white/10 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 outline-none select-text focus:border-emerald-400/50"
+              class="min-w-0 flex-1 rounded-md border px-2 py-1 text-[11px] outline-none select-text focus:border-emerald-400/60"
+              :class="inputBoxClass"
               @keyup.enter="applyGlobalShortcut()"
             />
             <button
               type="button"
-              class="shrink-0 rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] text-emerald-300 transition-colors hover:bg-emerald-500/30"
+              class="shrink-0 rounded-md px-2 py-1 text-[11px] transition-colors"
+              :class="
+                isLight
+                  ? 'bg-emerald-500 text-white hover:bg-emerald-600'
+                  : 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+              "
               @click="applyGlobalShortcut()"
             >
               应用
@@ -881,37 +1281,98 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
               class="rounded px-1.5 py-0.5 text-[10px] transition-colors"
               :class="
                 shortcutStatus.shortcut === preset && shortcutStatus.registered
-                  ? 'bg-emerald-500/25 text-emerald-200'
-                  : 'bg-white/8 text-slate-300 hover:bg-white/15'
+                  ? isLight
+                    ? 'bg-emerald-100 text-emerald-800 font-medium'
+                    : 'bg-emerald-500/25 text-emerald-200'
+                  : isLight
+                    ? 'bg-slate-200/80 text-slate-600 hover:bg-slate-300/80'
+                    : 'bg-white/8 text-slate-300 hover:bg-white/15'
               "
               @click="applyGlobalShortcut(preset)"
             >
               {{ preset }}
             </button>
           </div>
-          <p v-if="shortcutStatus.error" class="text-[10px] text-amber-300">
+          <p
+            v-if="shortcutStatus.error"
+            class="text-[10px]"
+            :class="isLight ? 'text-amber-700' : 'text-amber-300'"
+          >
             {{ shortcutStatus.error }}
           </p>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-1.5 border-t border-white/10 pt-2">
+        <!-- 数据备份保护 -->
+        <div class="space-y-1.5 border-t pt-2" :class="dividerClass">
+          <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <p class="font-medium">数据库异常备份保护</p>
+              <p
+                class="truncate text-[10px]"
+                :class="isLight ? 'text-slate-500' : 'text-slate-400'"
+                :title="dbHealth?.backup_dir || ''"
+              >
+                <template v-if="dbHealth?.last_backup_at">
+                  已保留 {{ dbHealth.backup_count }} 份 · 最近 {{ dbHealth.last_backup_at }}
+                </template>
+                <template v-else>
+                  每日自动快照（最多保留 5 份）
+                </template>
+              </p>
+            </div>
+            <button
+              type="button"
+              :disabled="backingUp"
+              class="shrink-0 rounded-md px-2 py-1 text-[11px] transition-colors disabled:opacity-50"
+              :class="
+                isLight
+                  ? 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                  : 'bg-white/10 text-slate-200 hover:bg-white/20'
+              "
+              @click="handleBackupNow"
+            >
+              {{ backingUp ? "备份中..." : "立即备份" }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 快捷维护工具 -->
+        <div
+          class="flex flex-wrap items-center justify-between gap-1.5 border-t pt-2"
+          :class="dividerClass"
+        >
           <button
             type="button"
-            class="rounded-md bg-white/10 px-2 py-1 text-[11px] text-slate-200 transition-colors hover:bg-white/20"
+            class="rounded-md px-2 py-1 text-[11px] transition-colors"
+            :class="
+              isLight
+                ? 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                : 'bg-white/10 text-slate-200 hover:bg-white/20'
+            "
             @click="triggerManualRollover"
           >
             立即顺延
           </button>
           <button
             type="button"
-            class="rounded-md bg-amber-500/20 px-2 py-1 text-[11px] text-amber-200 transition-colors hover:bg-amber-500/30"
+            class="rounded-md px-2 py-1 text-[11px] transition-colors"
+            :class="
+              isLight
+                ? 'bg-amber-100 text-amber-800 hover:bg-amber-200'
+                : 'bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+            "
             @click="handleSendTestReminder"
           >
             测试提醒
           </button>
           <button
             type="button"
-            class="rounded-md bg-sky-500/20 px-2 py-1 text-[11px] text-sky-200 transition-colors hover:bg-sky-500/30"
+            class="rounded-md px-2 py-1 text-[11px] transition-colors"
+            :class="
+              isLight
+                ? 'bg-sky-100 text-sky-800 hover:bg-sky-200'
+                : 'bg-sky-500/20 text-sky-200 hover:bg-sky-500/30'
+            "
             @click="handleResetCenter"
           >
             恢复居中
@@ -922,12 +1383,22 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
       <!-- 到点提醒横幅 -->
       <div
         v-if="activeReminders.length > 0"
-        class="shrink-0 space-y-1.5 border-b border-amber-400/25 bg-amber-500/12 px-3 py-2 text-xs"
+        class="shrink-0 space-y-1.5 border-b px-3 py-2 text-xs"
+        :class="
+          isLight
+            ? 'border-amber-300/80 bg-amber-50'
+            : 'border-amber-400/25 bg-amber-500/12'
+        "
       >
         <div
           v-for="entry in activeReminders"
           :key="`${entry.todo.id}-${entry.triggered_at}`"
-          class="rounded-xl border border-amber-400/35 bg-slate-900/85 px-2.5 py-2 shadow-sm"
+          class="rounded-xl border px-2.5 py-2 shadow-xs"
+          :class="
+            isLight
+              ? 'border-amber-300 bg-white'
+              : 'border-amber-400/35 bg-slate-900/85'
+          "
         >
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0 flex-1">
@@ -936,27 +1407,41 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                   class="rounded px-1.5 py-0.5 font-medium"
                   :class="
                     entry.missed
-                      ? 'bg-rose-500/25 text-rose-200'
-                      : 'bg-amber-500/25 text-amber-200'
+                      ? isLight
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-rose-500/25 text-rose-200'
+                      : isLight
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-amber-500/25 text-amber-200'
                   "
                 >
                   {{ entry.missed ? "休眠补发" : "到点提醒" }}
                 </span>
                 <span
                   v-if="entry.todo.remind_at"
-                  class="tabular-nums text-amber-200/90"
+                  class="tabular-nums"
+                  :class="isLight ? 'text-amber-700' : 'text-amber-200/90'"
                 >
                   {{ extractTimeFromRemindAt(entry.todo.remind_at) }}
                 </span>
               </div>
-              <p class="mt-1 truncate text-xs font-medium text-amber-50">
+              <p
+                class="mt-1 truncate text-xs font-medium"
+                :class="isLight ? 'text-slate-900' : 'text-amber-50'"
+                :title="entry.todo.title"
+              >
                 {{ entry.todo.title }}
               </p>
             </div>
             <button
               type="button"
               title="关闭提醒"
-              class="shrink-0 rounded px-1 text-xs text-slate-400 hover:bg-white/10 hover:text-slate-100"
+              class="shrink-0 rounded px-1 text-xs"
+              :class="
+                isLight
+                  ? 'text-slate-400 hover:bg-slate-200 hover:text-slate-700'
+                  : 'text-slate-400 hover:bg-white/10 hover:text-slate-100'
+              "
               @click="dismissReminder(entry.todo.id)"
             >
               &times;
@@ -967,14 +1452,24 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
             <template v-if="entry.todo.id > 0">
               <button
                 type="button"
-                class="rounded-md bg-white/10 px-2 py-0.5 text-slate-200 hover:bg-white/20"
+                class="rounded-md px-2 py-0.5"
+                :class="
+                  isLight
+                    ? 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                "
                 @click="spotlightTodo(entry.todo)"
               >
                 定位
               </button>
               <button
                 type="button"
-                class="rounded-md bg-amber-500/20 px-2 py-0.5 text-amber-200 hover:bg-amber-500/30"
+                class="rounded-md px-2 py-0.5"
+                :class="
+                  isLight
+                    ? 'bg-amber-100 text-amber-800 hover:bg-amber-200'
+                    : 'bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                "
                 @click="snoozeFromReminder(entry, 10)"
               >
                 延后 10 分钟
@@ -990,7 +1485,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
             <button
               v-else
               type="button"
-              class="rounded-md bg-amber-500/25 px-2 py-0.5 text-amber-100 hover:bg-amber-500/35"
+              class="rounded-md px-2 py-0.5"
+              :class="
+                isLight
+                  ? 'bg-amber-100 text-amber-800 hover:bg-amber-200'
+                  : 'bg-amber-500/25 text-amber-100 hover:bg-amber-500/35'
+              "
               @click="dismissReminder(entry.todo.id)"
             >
               知道了
@@ -1002,26 +1502,39 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
       <!-- 日期进度概览 -->
       <div class="shrink-0 px-3 pt-2.5 pb-2">
         <div class="flex items-center justify-between text-xs">
-          <span class="font-medium text-slate-200">
+          <span
+            class="font-medium"
+            :class="isLight ? 'text-slate-800' : 'text-slate-200'"
+          >
             {{
               activeTab === "today"
                 ? formatDisplayDate(todayStr, todayStr)
                 : "未来日程规划"
             }}
           </span>
-          <span v-if="activeTab === 'today'" class="text-[11px] text-slate-400">
+          <span
+            v-if="activeTab === 'today'"
+            class="text-[11px] tabular-nums"
+            :class="isLight ? 'text-slate-500' : 'text-slate-400'"
+          >
             待办 {{ summary.pending }} 项 · {{ progressPercent }}%
           </span>
-          <span v-else class="text-[11px] text-slate-400">
+          <span
+            v-else
+            class="text-[11px] tabular-nums"
+            :class="isLight ? 'text-slate-500' : 'text-slate-400'"
+          >
             共 {{ futureTodos.length }} 项待流转
           </span>
         </div>
         <div
           v-if="activeTab === 'today'"
-          class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10"
+          class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full"
+          :class="isLight ? 'bg-slate-200' : 'bg-white/10'"
         >
           <div
-            class="h-full rounded-full bg-emerald-400 transition-all duration-300"
+            class="h-full rounded-full transition-all duration-300"
+            :class="isMidnight ? 'bg-indigo-400' : 'bg-emerald-400'"
             :style="{ width: `${progressPercent}%` }"
           />
         </div>
@@ -1030,7 +1543,14 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
       <!-- 快速输入区 -->
       <div class="shrink-0 px-3 pb-2.5">
         <form
-          class="rounded-xl border border-white/10 bg-white/5 p-2 transition-colors focus-within:border-emerald-400/50"
+          class="rounded-xl border p-2 transition-colors focus-within:border-emerald-400/60"
+          :class="
+            isLight
+              ? 'border-slate-200 bg-white/90'
+              : isMidnight
+                ? 'border-indigo-300/15 bg-indigo-950/35'
+                : 'border-white/10 bg-white/5'
+          "
           @submit.prevent="handleCreateTodo"
         >
           <div class="flex items-center gap-1.5">
@@ -1038,12 +1558,18 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
               ref="quickInputRef"
               v-model="newTitle"
               type="text"
+              maxlength="300"
               :placeholder="
                 activeTab === 'today'
                   ? '添加今日待办，回车直接创建...'
                   : '添加未来日程事项，回车创建...'
               "
-              class="min-w-0 flex-1 bg-transparent px-1 py-0.5 text-xs text-slate-100 placeholder-slate-400 outline-none select-text"
+              class="min-w-0 flex-1 bg-transparent px-1 py-0.5 text-xs outline-none select-text"
+              :class="
+                isLight
+                  ? 'text-slate-800 placeholder-slate-400'
+                  : 'text-slate-100 placeholder-slate-400'
+              "
             />
             <button
               type="button"
@@ -1051,8 +1577,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
               class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-xs transition-colors"
               :class="
                 showCreateOptions || newRemindTime || newDate !== todayStr || newPriority > 0
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : 'text-slate-400 hover:bg-white/10 hover:text-slate-200'
+                  ? isLight
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : 'bg-emerald-500/20 text-emerald-300'
+                  : isLight
+                    ? 'text-slate-400 hover:bg-slate-200/70 hover:text-slate-700'
+                    : 'text-slate-400 hover:bg-white/10 hover:text-slate-200'
               "
               @click="showCreateOptions = !showCreateOptions"
             >
@@ -1081,7 +1611,8 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
           <!-- 展开的日期 / 提醒 / 优先级选项 -->
           <div
             v-if="showCreateOptions"
-            class="mt-2 space-y-2 border-t border-white/10 pt-2 text-[11px]"
+            class="mt-2 space-y-2 border-t pt-2 text-[11px]"
+            :class="dividerClass"
           >
             <div class="flex flex-wrap items-center gap-1">
               <button
@@ -1089,8 +1620,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                 class="rounded-md px-2 py-0.5 transition-colors"
                 :class="
                   newDate === todayStr
-                    ? 'bg-emerald-500/25 text-emerald-200'
-                    : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                    ? isLight
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-emerald-500/25 text-emerald-200'
+                    : isLight
+                      ? 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      : 'bg-white/5 text-slate-300 hover:bg-white/10'
                 "
                 @click="setQuickDate(0)"
               >
@@ -1101,8 +1636,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                 class="rounded-md px-2 py-0.5 transition-colors"
                 :class="
                   newDate === addDays(todayStr, 1)
-                    ? 'bg-sky-500/25 text-sky-200'
-                    : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                    ? isLight
+                      ? 'bg-sky-100 text-sky-800'
+                      : 'bg-sky-500/25 text-sky-200'
+                    : isLight
+                      ? 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      : 'bg-white/5 text-slate-300 hover:bg-white/10'
                 "
                 @click="setQuickDate(1)"
               >
@@ -1113,8 +1652,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                 class="rounded-md px-2 py-0.5 transition-colors"
                 :class="
                   newDate === addDays(todayStr, 2)
-                    ? 'bg-sky-500/25 text-sky-200'
-                    : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                    ? isLight
+                      ? 'bg-sky-100 text-sky-800'
+                      : 'bg-sky-500/25 text-sky-200'
+                    : isLight
+                      ? 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      : 'bg-white/5 text-slate-300 hover:bg-white/10'
                 "
                 @click="setQuickDate(2)"
               >
@@ -1123,17 +1666,22 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
               <input
                 v-model="newDate"
                 type="date"
-                class="ml-auto rounded-md border border-white/10 bg-slate-800/90 px-1.5 py-0.5 text-[11px] text-slate-200 outline-none select-text"
+                class="ml-auto rounded-md border px-1.5 py-0.5 text-[11px] outline-none select-text"
+                :class="inputBoxClass"
               />
             </div>
 
             <div class="flex items-center justify-between gap-2">
-              <label class="flex items-center gap-1.5 text-slate-400">
+              <label
+                class="flex items-center gap-1.5"
+                :class="isLight ? 'text-slate-600' : 'text-slate-400'"
+              >
                 <span>提醒</span>
                 <input
                   v-model="newRemindTime"
                   type="time"
-                  class="rounded-md border border-white/10 bg-slate-800/90 px-1.5 py-0.5 text-[11px] text-slate-200 outline-none select-text"
+                  class="rounded-md border px-1.5 py-0.5 text-[11px] outline-none select-text"
+                  :class="inputBoxClass"
                 />
               </label>
 
@@ -1145,8 +1693,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                   class="flex items-center gap-1 rounded-md px-1.5 py-0.5 transition-colors"
                   :class="
                     newPriority === opt.value
-                      ? 'bg-white/15 text-white'
-                      : 'text-slate-400 hover:bg-white/10'
+                      ? isLight
+                        ? 'bg-slate-200 text-slate-900 font-medium'
+                        : 'bg-white/15 text-white'
+                      : isLight
+                        ? 'text-slate-500 hover:bg-slate-100'
+                        : 'text-slate-400 hover:bg-white/10'
                   "
                   @click="newPriority = opt.value"
                 >
@@ -1165,14 +1717,21 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
         <template v-if="activeTab === 'today'">
           <div
             v-if="!loading && todayTodos.length === 0"
-            class="flex h-full flex-col items-center justify-center text-center text-slate-400"
+            class="flex h-full flex-col items-center justify-center text-center"
+            :class="isLight ? 'text-slate-500' : 'text-slate-400'"
           >
             <div
-              class="mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-white/5 text-emerald-400"
+              class="mb-2 flex h-10 w-10 items-center justify-center rounded-full text-emerald-500"
+              :class="isLight ? 'bg-emerald-50' : 'bg-white/5'"
             >
               &#10003;
             </div>
-            <p class="text-xs font-medium text-slate-300">今日暂无待办</p>
+            <p
+              class="text-xs font-medium"
+              :class="isLight ? 'text-slate-700' : 'text-slate-300'"
+            >
+              今日暂无待办
+            </p>
             <p class="mt-1 text-[11px] text-slate-500">
               在上方输入框键入内容并回车即可快速记录
             </p>
@@ -1190,8 +1749,10 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
               class="group rounded-xl border px-2.5 py-2 transition-colors"
               :class="
                 highlightedTodoId === item.id
-                  ? 'border-amber-400/70 bg-amber-500/15'
-                  : 'border-white/8 bg-white/5 hover:border-white/15 hover:bg-white/8'
+                  ? isLight
+                    ? 'border-amber-400 bg-amber-50'
+                    : 'border-amber-400/70 bg-amber-500/15'
+                  : itemCardClass
               "
             >
               <!-- 编辑模式 -->
@@ -1199,7 +1760,9 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                 <input
                   v-model="editTitle"
                   type="text"
-                  class="w-full rounded-lg border border-emerald-400/50 bg-slate-800 px-2 py-1 text-xs text-white outline-none select-text"
+                  maxlength="300"
+                  class="w-full rounded-lg border border-emerald-400/60 px-2 py-1 text-xs outline-none select-text"
+                  :class="inputBoxClass"
                   @keyup.enter="saveEdit(item)"
                   @keyup.esc="cancelEdit"
                 />
@@ -1207,16 +1770,19 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                   <input
                     v-model="editDate"
                     type="date"
-                    class="rounded-md border border-white/10 bg-slate-800 px-1.5 py-0.5 text-slate-200 outline-none select-text"
+                    class="rounded-md border px-1.5 py-0.5 outline-none select-text"
+                    :class="inputBoxClass"
                   />
                   <input
                     v-model="editRemindTime"
                     type="time"
-                    class="rounded-md border border-white/10 bg-slate-800 px-1.5 py-0.5 text-slate-200 outline-none select-text"
+                    class="rounded-md border px-1.5 py-0.5 outline-none select-text"
+                    :class="inputBoxClass"
                   />
                   <select
                     v-model.number="editPriority"
-                    class="rounded-md border border-white/10 bg-slate-800 px-1.5 py-0.5 text-slate-200 outline-none"
+                    class="rounded-md border px-1.5 py-0.5 outline-none"
+                    :class="inputBoxClass"
                   >
                     <option :value="0">普通</option>
                     <option :value="1">重要</option>
@@ -1226,7 +1792,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                 <div class="flex justify-end gap-1.5 text-[11px]">
                   <button
                     type="button"
-                    class="rounded-md bg-white/10 px-2 py-0.5 text-slate-300 hover:bg-white/15"
+                    class="rounded-md px-2 py-0.5"
+                    :class="
+                      isLight
+                        ? 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                        : 'bg-white/10 text-slate-300 hover:bg-white/15'
+                    "
                     @click="cancelEdit"
                   >
                     取消
@@ -1250,7 +1821,9 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                   :class="
                     item.is_completed
                       ? 'border-emerald-400 bg-emerald-500 text-slate-950'
-                      : 'border-slate-500 hover:border-emerald-400'
+                      : isLight
+                        ? 'border-slate-400 hover:border-emerald-500'
+                        : 'border-slate-500 hover:border-emerald-400'
                   "
                   @click="handleToggleTodo(item)"
                 >
@@ -1261,14 +1834,19 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
 
                 <div
                   class="min-w-0 flex-1"
+                  :title="item.title"
                   @dblclick="startEdit(item)"
                 >
                   <p
-                    class="break-words text-xs leading-snug transition-all"
+                    class="line-clamp-2 text-xs leading-snug [overflow-wrap:anywhere] transition-all"
                     :class="
                       item.is_completed
-                        ? 'text-slate-500 line-through'
-                        : 'text-slate-100'
+                        ? isLight
+                          ? 'text-slate-400 line-through'
+                          : 'text-slate-500 line-through'
+                        : isLight
+                          ? 'text-slate-800'
+                          : 'text-slate-100'
                     "
                   >
                     {{ item.title }}
@@ -1286,7 +1864,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                     </span>
                     <span
                       v-if="item.remind_at"
-                      class="rounded bg-white/8 px-1.5 py-0.2 text-slate-300"
+                      class="rounded px-1.5 py-0.2 tabular-nums"
+                      :class="
+                        isLight
+                          ? 'bg-slate-200/75 text-slate-600'
+                          : 'bg-white/8 text-slate-300'
+                      "
                     >
                       &#9200; {{ extractTimeFromRemindAt(item.remind_at) }}
                     </span>
@@ -1299,7 +1882,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                   <button
                     type="button"
                     title="编辑"
-                    class="rounded p-1 text-[11px] text-slate-400 hover:bg-white/10 hover:text-slate-100"
+                    class="rounded p-1 text-[11px]"
+                    :class="
+                      isLight
+                        ? 'text-slate-400 hover:bg-slate-200 hover:text-slate-800'
+                        : 'text-slate-400 hover:bg-white/10 hover:text-slate-100'
+                    "
                     @click="startEdit(item)"
                   >
                     &#9998;
@@ -1307,7 +1895,7 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                   <button
                     type="button"
                     title="删除"
-                    class="rounded p-1 text-[11px] text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                    class="rounded p-1 text-[11px] text-slate-400 hover:bg-rose-500/20 hover:text-rose-400"
                     @click="handleDeleteTodo(item.id)"
                   >
                     &times;
@@ -1322,9 +1910,15 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
         <template v-else>
           <div
             v-if="!loading && groupedFutureTodos.length === 0"
-            class="flex h-full flex-col items-center justify-center text-center text-slate-400"
+            class="flex h-full flex-col items-center justify-center text-center"
+            :class="isLight ? 'text-slate-500' : 'text-slate-400'"
           >
-            <p class="text-xs font-medium text-slate-300">暂无未来日程</p>
+            <p
+              class="text-xs font-medium"
+              :class="isLight ? 'text-slate-700' : 'text-slate-300'"
+            >
+              暂无未来日程
+            </p>
             <p class="mt-1 text-[11px] text-slate-500">
               提前安排未来待办，到期将自动流转至今日清单
             </p>
@@ -1337,7 +1931,8 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
               class="space-y-1.5"
             >
               <h3
-                class="flex items-center justify-between px-1 text-[11px] font-medium text-sky-300"
+                class="flex items-center justify-between px-1 text-[11px] font-medium"
+                :class="isLight ? 'text-sky-700' : 'text-sky-300'"
               >
                 <span>{{ group.label }}</span>
                 <span class="text-slate-500">{{ group.items.length }} 项</span>
@@ -1350,15 +1945,19 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                   class="group rounded-xl border px-2.5 py-2 transition-colors"
                   :class="
                     highlightedTodoId === item.id
-                      ? 'border-amber-400/70 bg-amber-500/15'
-                      : 'border-white/8 bg-white/5 hover:border-white/15 hover:bg-white/8'
+                      ? isLight
+                        ? 'border-amber-400 bg-amber-50'
+                        : 'border-amber-400/70 bg-amber-500/15'
+                      : itemCardClass
                   "
                 >
                   <div v-if="editingId === item.id" class="space-y-2">
                     <input
                       v-model="editTitle"
                       type="text"
-                      class="w-full rounded-lg border border-sky-400/50 bg-slate-800 px-2 py-1 text-xs text-white outline-none select-text"
+                      maxlength="300"
+                      class="w-full rounded-lg border border-sky-400/60 px-2 py-1 text-xs outline-none select-text"
+                      :class="inputBoxClass"
                       @keyup.enter="saveEdit(item)"
                       @keyup.esc="cancelEdit"
                     />
@@ -1366,16 +1965,19 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                       <input
                         v-model="editDate"
                         type="date"
-                        class="rounded-md border border-white/10 bg-slate-800 px-1.5 py-0.5 text-slate-200 outline-none select-text"
+                        class="rounded-md border px-1.5 py-0.5 outline-none select-text"
+                        :class="inputBoxClass"
                       />
                       <input
                         v-model="editRemindTime"
                         type="time"
-                        class="rounded-md border border-white/10 bg-slate-800 px-1.5 py-0.5 text-slate-200 outline-none select-text"
+                        class="rounded-md border px-1.5 py-0.5 outline-none select-text"
+                        :class="inputBoxClass"
                       />
                       <select
                         v-model.number="editPriority"
-                        class="rounded-md border border-white/10 bg-slate-800 px-1.5 py-0.5 text-slate-200 outline-none"
+                        class="rounded-md border px-1.5 py-0.5 outline-none"
+                        :class="inputBoxClass"
                       >
                         <option :value="0">普通</option>
                         <option :value="1">重要</option>
@@ -1385,7 +1987,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                     <div class="flex justify-end gap-1.5 text-[11px]">
                       <button
                         type="button"
-                        class="rounded-md bg-white/10 px-2 py-0.5 text-slate-300 hover:bg-white/15"
+                        class="rounded-md px-2 py-0.5"
+                        :class="
+                          isLight
+                            ? 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                            : 'bg-white/10 text-slate-300 hover:bg-white/15'
+                        "
                         @click="cancelEdit"
                       >
                         取消
@@ -1408,7 +2015,9 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                       :class="
                         item.is_completed
                           ? 'border-sky-400 bg-sky-500 text-slate-950'
-                          : 'border-slate-500 hover:border-sky-400'
+                          : isLight
+                            ? 'border-slate-400 hover:border-sky-500'
+                            : 'border-slate-500 hover:border-sky-400'
                       "
                       @click="handleToggleTodo(item)"
                     >
@@ -1420,13 +2029,21 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                       </span>
                     </button>
 
-                    <div class="min-w-0 flex-1" @dblclick="startEdit(item)">
+                    <div
+                      class="min-w-0 flex-1"
+                      :title="item.title"
+                      @dblclick="startEdit(item)"
+                    >
                       <p
-                        class="break-words text-xs leading-snug"
+                        class="line-clamp-2 text-xs leading-snug [overflow-wrap:anywhere]"
                         :class="
                           item.is_completed
-                            ? 'text-slate-500 line-through'
-                            : 'text-slate-100'
+                            ? isLight
+                              ? 'text-slate-400 line-through'
+                              : 'text-slate-500 line-through'
+                            : isLight
+                              ? 'text-slate-800'
+                              : 'text-slate-100'
                         "
                       >
                         {{ item.title }}
@@ -1444,7 +2061,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                         </span>
                         <span
                           v-if="item.remind_at"
-                          class="rounded bg-white/8 px-1.5 py-0.2 text-slate-300"
+                          class="rounded px-1.5 py-0.2 tabular-nums"
+                          :class="
+                            isLight
+                              ? 'bg-slate-200/75 text-slate-600'
+                              : 'bg-white/8 text-slate-300'
+                          "
                         >
                           &#9200; {{ extractTimeFromRemindAt(item.remind_at) }}
                         </span>
@@ -1457,7 +2079,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                       <button
                         type="button"
                         title="移到今天"
-                        class="rounded px-1.5 py-0.5 text-[10px] text-emerald-300 hover:bg-emerald-500/20"
+                        class="rounded px-1.5 py-0.5 text-[10px]"
+                        :class="
+                          isLight
+                            ? 'text-emerald-700 hover:bg-emerald-100'
+                            : 'text-emerald-300 hover:bg-emerald-500/20'
+                        "
                         @click="moveToToday(item)"
                       >
                         今日
@@ -1465,7 +2092,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                       <button
                         type="button"
                         title="编辑"
-                        class="rounded p-1 text-[11px] text-slate-400 hover:bg-white/10 hover:text-slate-100"
+                        class="rounded p-1 text-[11px]"
+                        :class="
+                          isLight
+                            ? 'text-slate-400 hover:bg-slate-200 hover:text-slate-800'
+                            : 'text-slate-400 hover:bg-white/10 hover:text-slate-100'
+                        "
                         @click="startEdit(item)"
                       >
                         &#9998;
@@ -1473,7 +2105,7 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                       <button
                         type="button"
                         title="删除"
-                        class="rounded p-1 text-[11px] text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                        class="rounded p-1 text-[11px] text-slate-400 hover:bg-rose-500/20 hover:text-rose-400"
                         @click="handleDeleteTodo(item.id)"
                       >
                         &times;
@@ -1489,12 +2121,22 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
 
       <!-- 底部状态栏 -->
       <footer
-        class="flex h-8 shrink-0 items-center justify-between border-t border-white/10 px-3 text-[11px] text-slate-400"
+        class="flex h-8 shrink-0 items-center justify-between border-t px-3 text-[11px]"
+        :class="[dividerClass, isLight ? 'text-slate-500' : 'text-slate-400']"
       >
-        <span v-if="noticeText" class="truncate text-emerald-300">
+        <span
+          v-if="noticeText"
+          class="truncate"
+          :class="isLight ? 'text-emerald-700' : 'text-emerald-300'"
+          :title="noticeText"
+        >
           {{ noticeText }}
         </span>
-        <span v-else-if="summary.next_todo" class="truncate">
+        <span
+          v-else-if="summary.next_todo"
+          class="truncate"
+          :title="summary.next_todo.title"
+        >
           下一项：{{ summary.next_todo.title }}
           <template v-if="summary.next_todo.remind_at">
             ({{ extractTimeFromRemindAt(summary.next_todo.remind_at) }})

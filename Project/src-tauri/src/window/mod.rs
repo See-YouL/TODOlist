@@ -72,27 +72,42 @@ fn nearest(work: Bounds, rect: Bounds) -> Option<Edge> {
 }
 
 impl Dock {
+    fn safe_floating(self) -> (f64, f64) {
+        let w = if self.floating.0 >= 280. {
+            self.floating.0
+        } else {
+            360.
+        };
+        let h = if self.floating.1 >= 320. {
+            self.floating.1
+        } else {
+            480.
+        };
+        (w, h)
+    }
+
     fn target(self, work: Bounds, scale: f64) -> Bounds {
         let px = |v: f64| (v * scale).round() as i32;
         let top = self.edge == Some(Edge::Top);
+        let floating = self.safe_floating();
         let (bw, bh) = if top {
-            (360_f64.min(self.floating.0.max(280.)), 34.)
+            (360_f64.min(floating.0.max(280.)), 34.)
         } else {
             (46., 180.)
         };
-        let (w, h) = if self.expanded {
-            self.floating
-        } else {
-            (bw, bh)
-        };
+        let (w, h) = if self.expanded { floating } else { (bw, bh) };
         let (w, h) = (px(w).min(work.w), px(h).min(work.h));
         let offset = px(self.offset);
         let x = match self.edge {
             Some(Edge::Right) => work.w - w,
-            Some(Edge::Top) => offset.clamp(0, work.w - w),
+            Some(Edge::Top) => offset.clamp(0, (work.w - w).max(0)),
             _ => 0,
         };
-        let y = if top { 0 } else { offset.clamp(0, work.h - h) };
+        let y = if top {
+            0
+        } else {
+            offset.clamp(0, (work.h - h).max(0))
+        };
         Bounds {
             x: work.x + x,
             y: work.y + y,
@@ -203,14 +218,57 @@ impl Gesture {
 }
 
 impl Bounds {
+    fn intersects(self, other: Bounds) -> bool {
+        self.x < other.x + other.w
+            && self.x + self.w > other.x
+            && self.y < other.y + other.h
+            && self.y + self.h > other.y
+    }
+
     fn fit(self, work: Bounds) -> Self {
-        let w = self.w.min(work.w);
-        let h = self.h.min(work.h);
+        let w = self.w.min(work.w).max(1);
+        let h = self.h.min(work.h).max(1);
         Self {
-            x: self.x.clamp(work.x, work.x + work.w - w),
-            y: self.y.clamp(work.y, work.y + work.h - h),
+            x: self.x.clamp(work.x, (work.x + work.w - w).max(work.x)),
+            y: self.y.clamp(work.y, (work.y + work.h - h).max(work.y)),
             w,
             h,
+        }
+    }
+
+    /// Recover a floating window after monitor unplug, DPI change, or resolution shrink.
+    fn recover_floating(self, work: Bounds, scale: f64, fallback: (f64, f64)) -> Self {
+        let min_w = (280. * scale).round() as i32;
+        let min_h = (320. * scale).round() as i32;
+        let base_w = if self.w > 0 {
+            self.w
+        } else {
+            (fallback.0.max(280.) * scale).round() as i32
+        };
+        let base_h = if self.h > 0 {
+            self.h
+        } else {
+            (fallback.1.max(320.) * scale).round() as i32
+        };
+        let w = base_w.max(min_w.min(work.w)).min(work.w);
+        let h = base_h.max(min_h.min(work.h)).min(work.h);
+
+        if !self.intersects(work) {
+            // Window was orphaned on an unplugged monitor: center it cleanly on the nearest valid work area.
+            Self {
+                x: work.x + (work.w - w) / 2,
+                y: work.y + (work.h - h) / 2,
+                w,
+                h,
+            }
+        } else {
+            Self {
+                x: self.x,
+                y: self.y,
+                w,
+                h,
+            }
+            .fit(work)
         }
     }
 }
@@ -321,6 +379,26 @@ fn update(
                     return Ok(next);
                 }
             }
+        }
+        "layout" => {
+            if next.gesture.is_some() {
+                return Ok(next);
+            }
+            if next.edge.is_none() {
+                let recovered = rect.recover_floating(work, scale, next.safe_floating());
+                next.floating = (recovered.w as f64 / scale, recovered.h as f64 / scale);
+                recovered
+            } else {
+                next.target(work, scale)
+            }
+        }
+        "collapse" => {
+            if next.gesture.is_some() || next.edge.is_none() {
+                return Ok(next);
+            }
+            next.locked = false;
+            next.expanded = false;
+            next.target(work, scale)
         }
         _ => {
             if action == "lock" {
@@ -475,7 +553,10 @@ unsafe extern "system" fn hook(
 
 pub fn install(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let window = app.get_webview_window("main").ok_or("找不到主窗口")?;
-    app.manage(Mutex::new(Dock::default()));
+    app.manage(Mutex::new(Dock {
+        floating: (360., 480.),
+        ..Default::default()
+    }));
     let _ = APP.set(app.clone());
     let hwnd = window.hwnd()?.0;
     if unsafe { SetWindowSubclass(hwnd, Some(hook), 1, 0) } == 0 {
@@ -675,5 +756,63 @@ mod tests {
                 assert_eq!(d.target(WORK, scale), bar);
             }
         }
+    }
+
+    #[test]
+    fn floating_recovers_when_monitor_unplugged_or_resolution_shrinks() {
+        let primary = Bounds {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+
+        // 1. Orphaned floating window from an unplugged left secondary monitor -> centered in primary work area.
+        let orphaned = Bounds {
+            x: -1500,
+            y: 120,
+            w: 360,
+            h: 480,
+        };
+        let centered = orphaned.recover_floating(primary, 1.0, (360., 480.));
+        assert_eq!(centered.x, (1920 - 360) / 2);
+        assert_eq!(centered.y, (1040 - 480) / 2);
+        assert_eq!((centered.w, centered.h), (360, 480));
+
+        // 2. Resolution shrinks so floating window overflows right/bottom -> clamped inside shrunk work area.
+        let small_screen = Bounds {
+            x: 0,
+            y: 0,
+            w: 1024,
+            h: 560,
+        };
+        let overflowing = Bounds {
+            x: 820,
+            y: 300,
+            w: 500,
+            h: 640,
+        };
+        let clamped = overflowing.recover_floating(small_screen, 1.0, (360., 480.));
+        assert!(clamped.x >= small_screen.x);
+        assert!(clamped.y >= small_screen.y);
+        assert!(clamped.x + clamped.w <= small_screen.x + small_screen.w);
+        assert!(clamped.y + clamped.h <= small_screen.y + small_screen.h);
+        assert_eq!(clamped.h, 560);
+
+        // 3. Docked window when resolution shrinks stays strictly inside work area.
+        let mut docked = Dock {
+            edge: Some(Edge::Right),
+            expanded: true,
+            offset: 900.,
+            floating: (500., 700.),
+            ..Default::default()
+        };
+        let panel = docked.target(small_screen, 1.0);
+        assert_eq!(panel.x + panel.w, small_screen.w);
+        assert!(panel.y >= small_screen.y && panel.y + panel.h <= small_screen.h);
+        docked.expanded = false;
+        let bar = docked.target(small_screen, 1.0);
+        assert_eq!(bar.x + bar.w, small_screen.w);
+        assert!(bar.y >= small_screen.y && bar.y + bar.h <= small_screen.h);
     }
 }

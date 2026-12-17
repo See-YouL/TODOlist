@@ -1,11 +1,15 @@
 [package]
 name = "project"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Windows 轻量化置顶与边缘吸附待办工具"
+authors = ["TODOlist"]
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[[bin]]
+name = "TODOlist"
+path = "src/main.rs"
 
 [lib]
 # The `_lib` suffix may seem redundant but it is necessary

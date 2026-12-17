@@ -27,6 +27,25 @@
 
 ## 操作记录
 
+### 2026-12-17 20:46:18 (+08:00)
+
+- **修改的文件**：
+  - `Project/src-tauri/nsis/hooks.nsh`（新增）
+  - `Project/src-tauri/src/db/mod.rs`、`Project/src-tauri/src/window/mod.rs`、`Project/src-tauri/src/commands/mod.rs`、`Project/src-tauri/src/lib.rs`（修改）
+  - `Project/src-tauri/tauri.conf.json`、`Project/src-tauri/Cargo.toml`（修改）
+  - `Project/src/types/todo.ts`、`Project/src/api/todo.ts`、`Project/src/api/window.ts`、`Project/src/style.css`、`Project/src/components/DockedBarView.vue`、`Project/src/components/FloatingView.vue`（修改）
+  - `README.md`、`AGENTS.md`、`Operation.md`（修改）
+- **修改文件的作用**：
+  - 执行 Phase 4 计划：扩展 `AppSettings` 持久化支持失焦透明度（`blur_opacity`，45~100）、边缘吸附展开方式（`expand_mode`：`hover` / `click`）与三套界面主题（`theme`：`slate` / `midnight` / `light`）。
+  - 在 `db/mod.rs` 新增 SQLite 完整性校验（`PRAGMA quick_check`）、损坏库自动隔离与备份优先恢复机制，以及每日自动滚动快照备份（最多保留 5 份）与手动备份 IPC（`db_health_get`、`db_backup_now`）。
+  - 在 `window/mod.rs` 补全多屏拔插与分辨率变化时的悬浮窗口离屏自动居中与越界贴合保护，新增吸附态一键收起动作（`collapse`）与默认悬浮尺寸初始化。
+  - 完善前端设置面板与视觉打磨：新增失焦透明度滑块与平滑淡化、悬停/点击双展开模式、三套主题适配悬浮窗与吸附条、数据库容灾提示与手动备份入口、吸附展开态收起按钮，以及待办列表两行截断（`line-clamp-2` + 任意字符断行）与横竖吸附条溢出截断。
+  - 配置 Windows NSIS 中文安装包（`SimpChinese`、`currentUser` 免管理员安装、WebView2 `downloadBootstrapper` 静默引导、`lzma` 压缩、应用与安装器图标、开始菜单目录），并新增 `nsis/hooks.nsh` 在卸载后自动清理开机自启注册表残留。
+  - 验证通过：`pnpm --dir Project build`（`vue-tsc` + `vite build`）、`cargo test`（14 项单元与压力测试全通过，含损坏库恢复、500 条批量压力与多屏离屏复位测试）、`pnpm --dir Project tauri build --bundles nsis` 成功产出 `TODOlist_0.1.0_x64-setup.exe`（2.34 MiB，满足 `< 10 MB` 目标）。
+  - 同步更新 `README.md` 与 `AGENTS.md` 目录结构，并在 `Operation.md` 顶部追加本次操作日志。
+- **Agent 工具**：Antigravity
+- **大语言模型**：Gemini 4 Neon (High)
+
 ### 2026-12-17 20:09:49 (+08:00)
 
 - **修改的文件**：

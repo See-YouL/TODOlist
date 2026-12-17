@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
   CreateTodoPayload,
+  DbHealthStatus,
   ShortcutStatus,
   TodoItem,
   TodoSummary,
@@ -124,4 +125,12 @@ export function windowSetAlwaysOnTop(alwaysOnTop: boolean): Promise<boolean> {
 
 export function windowResetCenter(): Promise<void> {
   return invoke<void>("window_reset_center");
+}
+
+export function dbHealthGet(): Promise<DbHealthStatus> {
+  return invoke<DbHealthStatus>("db_health_get");
+}
+
+export function dbBackupNow(): Promise<DbHealthStatus> {
+  return invoke<DbHealthStatus>("db_backup_now");
 }

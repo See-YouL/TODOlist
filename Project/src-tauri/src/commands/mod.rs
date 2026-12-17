@@ -1,5 +1,6 @@
 use crate::db::{
-    self, AppSettings, CreateTodoPayload, DbState, TodoItem, TodoSummary, UpdateTodoPayload,
+    self, AppSettings, CreateTodoPayload, DbHealthState, DbHealthStatus, DbState, TodoItem,
+    TodoSummary, UpdateTodoPayload,
 };
 use crate::reminder::{self, ReminderState};
 use crate::{ShortcutStatus, set_always_on_top_synced, set_autostart_synced, update_global_shortcut};
@@ -210,6 +211,36 @@ pub fn shortcut_update(
 #[tauri::command]
 pub fn window_set_always_on_top(app: AppHandle, always_on_top: bool) -> Result<bool, String> {
     set_always_on_top_synced(&app, always_on_top)
+}
+
+#[tauri::command]
+pub fn db_health_get(health: State<'_, DbHealthState>) -> Result<DbHealthStatus, String> {
+    let mut guard = health
+        .status
+        .lock()
+        .map_err(|_| "读取数据库状态锁失败".to_string())?;
+    db::refresh_backup_status(&health.backup_dir, &mut guard);
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+pub fn db_backup_now(
+    db: State<'_, DbState>,
+    health: State<'_, DbHealthState>,
+) -> Result<DbHealthStatus, String> {
+    {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "数据库锁获取失败".to_string())?;
+        db::create_backup(&conn, &health.backup_dir)?;
+    }
+    let mut guard = health
+        .status
+        .lock()
+        .map_err(|_| "更新备份状态锁失败".to_string())?;
+    db::refresh_backup_status(&health.backup_dir, &mut guard);
+    Ok(guard.clone())
 }
 
 #[tauri::command]

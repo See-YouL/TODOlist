@@ -1,3 +1,6 @@
+export type ExpandMode = "hover" | "click";
+export type ThemeMode = "slate" | "midnight" | "light";
+
 export interface TodoItem {
   id: number;
   title: string;
@@ -24,6 +27,17 @@ export interface AppSettings {
   auto_rollover_overdue: boolean;
   reminder_sound_enabled: boolean;
   global_shortcut: string;
+  blur_opacity: number;
+  expand_mode: ExpandMode;
+  theme: ThemeMode;
+}
+
+export interface DbHealthStatus {
+  recovered: boolean;
+  recovery_notice: string | null;
+  backup_count: number;
+  last_backup_at: string | null;
+  backup_dir: string;
 }
 
 export interface ShortcutStatus {
