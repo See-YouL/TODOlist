@@ -4,11 +4,19 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
+    System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    },
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
+
+const PBT_APMPOWERSTATUSCHANGE_EVT: usize = 0x000A;
+const PBT_APMRESUMESUSPEND_EVT: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC_EVT: usize = 0x0012;
+const WTS_SESSION_UNLOCK_EVT: usize = 0x0008;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
@@ -356,6 +364,64 @@ pub fn window_set_lock_expanded(
     update(&window, "lock", locked, None, None)
 }
 
+pub fn reset_center(app: &AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("找不到主窗口")?;
+    let state = window.state::<Mutex<Dock>>();
+    let mut current = state.lock().map_err(|e| e.to_string())?;
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?.0;
+    let (work, _) = geometry(hwnd)?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+
+    let (fw, fh) = if current.floating.0 >= 280. && current.floating.1 >= 320. {
+        current.floating
+    } else {
+        (360., 480.)
+    };
+    let w = (fw * scale).round().min(work.w as f64) as i32;
+    let h = (fh * scale).round().min(work.h as f64) as i32;
+    let target = Bounds {
+        x: work.x + (work.w - w) / 2,
+        y: work.y + (work.h - h) / 2,
+        w,
+        h,
+    };
+
+    place(hwnd, target)?;
+    current.edge = None;
+    current.expanded = false;
+    current.gesture = None;
+    current.floating = (fw, fh);
+    drop(current);
+
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    let _ = app.emit("dock-change", "layout");
+    Ok(())
+}
+
+pub fn expand_for_focus(app: &AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("找不到主窗口")?;
+    let state = window.state::<Mutex<Dock>>();
+    let mut current = state.lock().map_err(|e| e.to_string())?;
+    if current.edge.is_some() {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0;
+        let (work, rect) = geometry(hwnd)?;
+        let scale = window.scale_factor().map_err(|e| e.to_string())?;
+        let mut next = *current;
+        next.locked = true;
+        next.expanded = true;
+        let target = next.target(work, scale);
+        if target != rect {
+            place(hwnd, target)?;
+        }
+        *current = next;
+        drop(current);
+        let _ = app.emit("dock-change", "layout");
+    }
+    Ok(())
+}
+
 unsafe extern "system" fn hook(
     hwnd: HWND,
     msg: u32,
@@ -364,15 +430,43 @@ unsafe extern "system" fn hook(
     id: usize,
     _: usize,
 ) -> isize {
+    let mut wake_reminder = false;
     let action = match msg {
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => Some("layout"),
+        WM_POWERBROADCAST => {
+            if matches!(
+                w,
+                PBT_APMRESUMEAUTOMATIC_EVT
+                    | PBT_APMRESUMESUSPEND_EVT
+                    | PBT_APMPOWERSTATUSCHANGE_EVT
+            ) {
+                wake_reminder = true;
+            }
+            None
+        }
+        WM_TIMECHANGE => {
+            wake_reminder = true;
+            None
+        }
+        WM_WTSSESSION_CHANGE => {
+            if w == WTS_SESSION_UNLOCK_EVT {
+                wake_reminder = true;
+            }
+            None
+        }
         WM_NCDESTROY => {
-            unsafe { RemoveWindowSubclass(hwnd, Some(hook), id) };
+            unsafe {
+                WTSUnRegisterSessionNotification(hwnd);
+                RemoveWindowSubclass(hwnd, Some(hook), id);
+            };
             None
         }
         _ => None,
     };
     let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
+    if wake_reminder {
+        crate::reminder::notify_system_wake();
+    }
     if let (Some(app), Some(action)) = (APP.get(), action) {
         let _ = app.emit("dock-change", action);
     }
@@ -383,8 +477,12 @@ pub fn install(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let window = app.get_webview_window("main").ok_or("找不到主窗口")?;
     app.manage(Mutex::new(Dock::default()));
     let _ = APP.set(app.clone());
-    if unsafe { SetWindowSubclass(window.hwnd()?.0, Some(hook), 1, 0) } == 0 {
+    let hwnd = window.hwnd()?.0;
+    if unsafe { SetWindowSubclass(hwnd, Some(hook), 1, 0) } == 0 {
         return Err("无法监听窗口拖动".into());
+    }
+    unsafe {
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
     }
     Ok(())
 }

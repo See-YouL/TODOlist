@@ -27,6 +27,25 @@
 
 ## 操作记录
 
+### 2026-12-17 20:09:49 (+08:00)
+
+- **修改的文件**：
+  - `Project/src-tauri/src/reminder/mod.rs`（新增）
+  - `Project/src-tauri/Cargo.toml`、`Project/src-tauri/Cargo.lock`、`Project/src-tauri/capabilities/default.json`（修改）
+  - `Project/src-tauri/src/db/mod.rs`、`Project/src-tauri/src/commands/mod.rs`、`Project/src-tauri/src/window/mod.rs`、`Project/src-tauri/src/lib.rs`（修改）
+  - `Project/src/types/todo.ts`、`Project/src/api/todo.ts`、`Project/src/components/DockedBarView.vue`、`Project/src/components/FloatingView.vue`（修改）
+  - `README.md`、`AGENTS.md`、`Operation.md`（修改）
+- **修改文件的作用**：
+  - 执行 Phase 3 计划，引入 `tokio`、`tauri-plugin-notification`、`tauri-plugin-autostart` 与 `tauri-plugin-global-shortcut`，新增基于 `tokio::select!` 的单定时器后台提醒调度器 `reminder/mod.rs`，支持 Windows 原生 Toast 通知与 `todo:reminder-triggered` 前端事件广播，避免空转轮询。
+  - 为 SQLite `todos` 表平滑迁移增加 `reminded_at` 防重发字段及索引，新增待提醒查询、延后提醒（Snooze）与设置项持久化（`reminder_sound_enabled`、`global_shortcut`）。
+  - 在 Win32 窗口子类监听 `WM_POWERBROADCAST`、`WM_TIMECHANGE` 与 `WM_WTSSESSION_CHANGE`（锁屏解锁），实现休眠/锁屏唤醒后自动检查补发错过提醒；新增窗口居中复位与快捷呼出展开逻辑。
+  - 升级系统托盘右键菜单（显示/隐藏、窗口置顶同步、恢复居中位置、开机自启同步、退出），并接入全局快捷键（默认 `Alt+Space`，冲突时优雅降级提示并支持设置页切换）实现快速呼出并聚焦输入框。
+  - 在前端新增到点/补发提醒交互横幅（定位、延后 10 分钟、一键完成）、列表高亮与轻提示音、吸附条脉冲视觉提醒以及扩展设置面板。
+  - 验证通过：`pnpm --dir Project build`（`vue-tsc` + `vite build`）、`cargo test`（10 项单元测试全通过，含数据库迁移与提醒调度/补发测试）与 `cargo build` 全量编译零警告。
+  - 同步更新 `README.md` 和 `AGENTS.md` 目录结构，并在 `Operation.md` 顶部追加本次操作日志。
+- **Agent 工具**：Antigravity
+- **大语言模型**：Gemini 4 Neon (High)
+
 ### 2026-12-17 04:44:59 (+08:00)
 
 - **修改的文件**：`Project/src-tauri/src/window/mod.rs`、`Project/src-tauri/tauri.conf.json`、`Project/src-tauri/capabilities/default.json`、`Project/src/api/window.ts`、`Project/src/components/FloatingView.vue`、`Project/src/components/DockedBarView.vue`、`AGENTS.md`、`README.md`、`Operation.md`。

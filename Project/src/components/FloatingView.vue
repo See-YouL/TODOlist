@@ -1,24 +1,39 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { AppSettings, TodoItem, TodoSummary } from "../types/todo";
+import type {
+  AppSettings,
+  ReminderTriggeredEvent,
+  ShortcutStatus,
+  TodoItem,
+  TodoSummary,
+} from "../types/todo";
 import {
   addDays,
+  autostartGet,
+  autostartSet,
   combineRemindAt,
   extractTimeFromRemindAt,
   formatDisplayDate,
   getTodayDateString,
+  reminderSendTest,
   settingsGet,
   settingsUpdate,
+  shortcutGet,
+  shortcutUpdate,
   todoCreate,
   todoDelete,
   todoGetSummary,
   todoListByDate,
   todoListFuture,
   todoRolloverOverdue,
+  todoSnoozeReminder,
   todoToggle,
   todoUpdate,
+  windowResetCenter,
+  windowSetAlwaysOnTop,
 } from "../api/todo";
 
 import DockedBarView from "./DockedBarView.vue";
@@ -29,10 +44,28 @@ type ActiveTab = "today" | "future";
 const appWindow = getCurrentWindow();
 
 const alwaysOnTop = ref(true);
+const autostartEnabled = ref(false);
 const activeTab = ref<ActiveTab>("today");
 const todayStr = ref(getTodayDateString());
 const showSettings = ref(false);
-const settings = ref<AppSettings>({ auto_rollover_overdue: true });
+const settings = ref<AppSettings>({
+  auto_rollover_overdue: true,
+  reminder_sound_enabled: true,
+  global_shortcut: "Alt+Space",
+});
+const shortcutStatus = ref<ShortcutStatus>({
+  shortcut: "Alt+Space",
+  registered: false,
+  error: null,
+});
+const shortcutDraft = ref("Alt+Space");
+const shortcutPresets = ["Alt+Space", "Alt+Shift+Space", "Ctrl+Alt+T"];
+
+const quickInputRef = ref<HTMLInputElement | null>(null);
+const activeReminders = ref<ReminderTriggeredEvent[]>([]);
+const highlightedTodoId = ref<number | null>(null);
+let highlightTimer: number | null = null;
+const eventUnlisteners: UnlistenFn[] = [];
 
 const todayTodos = ref<TodoItem[]>([]);
 const futureTodos = ref<TodoItem[]>([]);
@@ -183,6 +216,94 @@ function handleWindowFocus() {
   void checkAndHandleDayChange(false);
 }
 
+function playReminderChime() {
+  if (!settings.value.reminder_sound_enabled) return;
+  try {
+    const AudioCtx = window.AudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const tones = [
+      { freq: 880, start: 0, duration: 0.14 },
+      { freq: 1174.66, start: 0.14, duration: 0.22 },
+    ];
+    for (const tone of tones) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(tone.freq, now + tone.start);
+      gain.gain.setValueAtTime(0.001, now + tone.start);
+      gain.gain.exponentialRampToValueAtTime(0.12, now + tone.start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(
+        0.001,
+        now + tone.start + tone.duration
+      );
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + tone.start);
+      osc.stop(now + tone.start + tone.duration + 0.02);
+    }
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 600);
+  } catch {
+    // 忽略音频环境不可用错误
+  }
+}
+
+function spotlightTodo(todo: TodoItem) {
+  if (todo.id <= 0) return;
+  activeTab.value = todo.scheduled_date > todayStr.value ? "future" : "today";
+  highlightedTodoId.value = todo.id;
+  if (highlightTimer !== null) {
+    window.clearTimeout(highlightTimer);
+  }
+  highlightTimer = window.setTimeout(() => {
+    highlightedTodoId.value = null;
+    highlightTimer = null;
+  }, 5000);
+}
+
+function dismissReminder(todoId: number) {
+  activeReminders.value = activeReminders.value.filter(
+    (entry) => entry.todo.id !== todoId
+  );
+}
+
+async function completeFromReminder(event: ReminderTriggeredEvent) {
+  dismissReminder(event.todo.id);
+  if (event.todo.id <= 0) return;
+  try {
+    const updated = await todoToggle(event.todo.id);
+    if (!updated.is_completed) {
+      await todoToggle(event.todo.id);
+    }
+    showNotice(`已完成「${event.todo.title}」`);
+    await refreshAll();
+  } catch (err) {
+    showNotice(`标记完成失败：${String(err)}`);
+  }
+}
+
+async function snoozeFromReminder(event: ReminderTriggeredEvent, minutes = 10) {
+  dismissReminder(event.todo.id);
+  if (event.todo.id <= 0) return;
+  try {
+    await todoSnoozeReminder(event.todo.id, minutes);
+    showNotice(`已延后 ${minutes} 分钟再次提醒`);
+    await refreshAll();
+  } catch (err) {
+    showNotice(`延后提醒失败：${String(err)}`);
+  }
+}
+
+async function focusQuickInput() {
+  showSettings.value = false;
+  await nextTick();
+  quickInputRef.value?.focus();
+  quickInputRef.value?.select();
+}
+
 onMounted(async () => {
   try {
     alwaysOnTop.value = await appWindow.isAlwaysOnTop();
@@ -192,9 +313,56 @@ onMounted(async () => {
 
   try {
     settings.value = await settingsGet();
+    shortcutDraft.value = settings.value.global_shortcut;
   } catch {
-    settings.value = { auto_rollover_overdue: true };
+    settings.value = {
+      auto_rollover_overdue: true,
+      reminder_sound_enabled: true,
+      global_shortcut: "Alt+Space",
+    };
   }
+
+  try {
+    autostartEnabled.value = await autostartGet();
+  } catch {
+    autostartEnabled.value = false;
+  }
+
+  try {
+    shortcutStatus.value = await shortcutGet();
+    shortcutDraft.value =
+      shortcutStatus.value.shortcut || settings.value.global_shortcut;
+  } catch {
+    shortcutStatus.value = {
+      shortcut: settings.value.global_shortcut,
+      registered: false,
+      error: null,
+    };
+  }
+
+  eventUnlisteners.push(
+    await listen<ReminderTriggeredEvent>("todo:reminder-triggered", (ev) => {
+      const payload = ev.payload;
+      activeReminders.value = [
+        payload,
+        ...activeReminders.value.filter(
+          (item) => item.todo.id !== payload.todo.id
+        ),
+      ].slice(0, 5);
+      spotlightTodo(payload.todo);
+      playReminderChime();
+      void refreshAll();
+    }),
+    await listen("app:quick-add", () => {
+      void focusQuickInput();
+    }),
+    await listen<boolean>("app:always-on-top-changed", (ev) => {
+      alwaysOnTop.value = Boolean(ev.payload);
+    }),
+    await listen<boolean>("app:autostart-changed", (ev) => {
+      autostartEnabled.value = Boolean(ev.payload);
+    })
+  );
 
   await checkAndHandleDayChange(true);
   scheduleMidnightRefresh();
@@ -203,18 +371,86 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener("focus", handleWindowFocus);
+  for (const unlisten of eventUnlisteners) {
+    unlisten();
+  }
   if (midnightTimer !== null) {
     window.clearTimeout(midnightTimer);
   }
   if (noticeTimer !== null) {
     window.clearTimeout(noticeTimer);
   }
+  if (highlightTimer !== null) {
+    window.clearTimeout(highlightTimer);
+  }
 });
 
 async function toggleAlwaysOnTop() {
   const next = !alwaysOnTop.value;
-  await appWindow.setAlwaysOnTop(next);
-  alwaysOnTop.value = next;
+  try {
+    alwaysOnTop.value = await windowSetAlwaysOnTop(next);
+  } catch {
+    await appWindow.setAlwaysOnTop(next);
+    alwaysOnTop.value = next;
+  }
+}
+
+async function toggleAutostart() {
+  const next = !autostartEnabled.value;
+  try {
+    autostartEnabled.value = await autostartSet(next);
+    showNotice(autostartEnabled.value ? "已开启开机自启" : "已关闭开机自启");
+  } catch (err) {
+    showNotice(`设置开机自启失败：${String(err)}`);
+  }
+}
+
+async function toggleReminderSound() {
+  const nextVal = !settings.value.reminder_sound_enabled;
+  try {
+    settings.value = await settingsUpdate("reminder_sound_enabled", String(nextVal));
+    showNotice(nextVal ? "已开启提醒提示音" : "已关闭提醒提示音");
+  } catch (err) {
+    showNotice(`保存设置失败：${String(err)}`);
+  }
+}
+
+async function applyGlobalShortcut(value?: string) {
+  const target = (value ?? shortcutDraft.value).trim();
+  shortcutDraft.value = target;
+  try {
+    const status = await shortcutUpdate(target);
+    shortcutStatus.value = status;
+    if (status.registered) {
+      settings.value.global_shortcut = status.shortcut;
+      showNotice(`全局快捷键已更新为 ${status.shortcut}`);
+    } else if (!target) {
+      settings.value.global_shortcut = "";
+      showNotice("已禁用全局呼出快捷键");
+    } else {
+      showNotice(status.error || "快捷键注册失败，请尝试其他组合");
+    }
+  } catch (err) {
+    showNotice(`更新快捷键失败：${String(err)}`);
+  }
+}
+
+async function handleSendTestReminder() {
+  try {
+    await reminderSendTest();
+    showNotice("已发送测试通知与窗口提醒");
+  } catch (err) {
+    showNotice(`发送测试通知失败：${String(err)}`);
+  }
+}
+
+async function handleResetCenter() {
+  try {
+    await windowResetCenter();
+    showNotice("已恢复窗口居中位置");
+  } catch (err) {
+    showNotice(`恢复位置失败：${String(err)}`);
+  }
 }
 
 async function hideToTray() {
@@ -384,7 +620,13 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
         :data-grip="direction" aria-hidden="true"
         class="absolute z-50 touch-none" :class="classes" />
     </template>
-    <DockedBarView v-if="bar" :edge="bar" :summary="summary" @expand="expand" />
+    <DockedBarView
+      v-if="bar"
+      :edge="bar"
+      :summary="summary"
+      :alert-reminder="activeReminders[0] ?? null"
+      @expand="expand"
+    />
     <div v-show="!bar"
       class="relative flex h-full w-full flex-col overflow-hidden rounded-2xl border border-white/15 bg-slate-900/92 text-slate-100 shadow-2xl backdrop-blur-md"
     >
@@ -524,10 +766,10 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
         </div>
       </header>
 
-      <!-- 简易设置面板 -->
+      <!-- 设置面板 -->
       <div
         v-if="showSettings"
-        class="border-b border-white/10 bg-slate-800/90 px-3 py-2.5 text-xs"
+        class="todo-scroll max-h-72 space-y-2.5 overflow-y-auto border-b border-white/10 bg-slate-800/95 px-3 py-2.5 text-xs"
       >
         <div class="flex items-center justify-between gap-2">
           <div>
@@ -554,8 +796,105 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
             />
           </button>
         </div>
-        <div class="mt-2 flex items-center justify-between border-t border-white/10 pt-2">
-          <span class="text-[11px] text-slate-400">手动检查历史未完成事项</span>
+
+        <div class="flex items-center justify-between border-t border-white/10 pt-2">
+          <div>
+            <p class="font-medium text-slate-100">开机自启</p>
+            <p class="text-[11px] text-slate-400">
+              随 Windows 登录自动后台启动（与托盘同步）
+            </p>
+          </div>
+          <button
+            type="button"
+            class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors"
+            :class="autostartEnabled ? 'bg-emerald-500' : 'bg-slate-600'"
+            @click="toggleAutostart"
+          >
+            <span
+              class="inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform"
+              :class="autostartEnabled ? 'translate-x-4.5' : 'translate-x-1'"
+            />
+          </button>
+        </div>
+
+        <div class="flex items-center justify-between border-t border-white/10 pt-2">
+          <div>
+            <p class="font-medium text-slate-100">提醒提示音</p>
+            <p class="text-[11px] text-slate-400">
+              到点通知时播放轻提示音并高亮窗口
+            </p>
+          </div>
+          <button
+            type="button"
+            class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors"
+            :class="
+              settings.reminder_sound_enabled ? 'bg-emerald-500' : 'bg-slate-600'
+            "
+            @click="toggleReminderSound"
+          >
+            <span
+              class="inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform"
+              :class="
+                settings.reminder_sound_enabled
+                  ? 'translate-x-4.5'
+                  : 'translate-x-1'
+              "
+            />
+          </button>
+        </div>
+
+        <div class="space-y-1.5 border-t border-white/10 pt-2">
+          <div class="flex items-center justify-between">
+            <p class="font-medium text-slate-100">全局呼出快捷键</p>
+            <span
+              class="rounded px-1.5 py-0.5 text-[10px]"
+              :class="
+                shortcutStatus.registered
+                  ? 'bg-emerald-500/20 text-emerald-300'
+                  : 'bg-amber-500/20 text-amber-300'
+              "
+            >
+              {{ shortcutStatus.registered ? "已生效" : "未生效" }}
+            </span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <input
+              v-model="shortcutDraft"
+              type="text"
+              placeholder="如 Alt+Space"
+              class="min-w-0 flex-1 rounded-md border border-white/10 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 outline-none select-text focus:border-emerald-400/50"
+              @keyup.enter="applyGlobalShortcut()"
+            />
+            <button
+              type="button"
+              class="shrink-0 rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] text-emerald-300 transition-colors hover:bg-emerald-500/30"
+              @click="applyGlobalShortcut()"
+            >
+              应用
+            </button>
+          </div>
+          <div class="flex flex-wrap gap-1">
+            <button
+              v-for="preset in shortcutPresets"
+              :key="preset"
+              type="button"
+              class="rounded px-1.5 py-0.5 text-[10px] transition-colors"
+              :class="
+                shortcutStatus.shortcut === preset && shortcutStatus.registered
+                  ? 'bg-emerald-500/25 text-emerald-200'
+                  : 'bg-white/8 text-slate-300 hover:bg-white/15'
+              "
+              @click="applyGlobalShortcut(preset)"
+            >
+              {{ preset }}
+            </button>
+          </div>
+          <p v-if="shortcutStatus.error" class="text-[10px] text-amber-300">
+            {{ shortcutStatus.error }}
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-1.5 border-t border-white/10 pt-2">
           <button
             type="button"
             class="rounded-md bg-white/10 px-2 py-1 text-[11px] text-slate-200 transition-colors hover:bg-white/20"
@@ -563,6 +902,100 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
           >
             立即顺延
           </button>
+          <button
+            type="button"
+            class="rounded-md bg-amber-500/20 px-2 py-1 text-[11px] text-amber-200 transition-colors hover:bg-amber-500/30"
+            @click="handleSendTestReminder"
+          >
+            测试提醒
+          </button>
+          <button
+            type="button"
+            class="rounded-md bg-sky-500/20 px-2 py-1 text-[11px] text-sky-200 transition-colors hover:bg-sky-500/30"
+            @click="handleResetCenter"
+          >
+            恢复居中
+          </button>
+        </div>
+      </div>
+
+      <!-- 到点提醒横幅 -->
+      <div
+        v-if="activeReminders.length > 0"
+        class="shrink-0 space-y-1.5 border-b border-amber-400/25 bg-amber-500/12 px-3 py-2 text-xs"
+      >
+        <div
+          v-for="entry in activeReminders"
+          :key="`${entry.todo.id}-${entry.triggered_at}`"
+          class="rounded-xl border border-amber-400/35 bg-slate-900/85 px-2.5 py-2 shadow-sm"
+        >
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5 text-[10px]">
+                <span
+                  class="rounded px-1.5 py-0.5 font-medium"
+                  :class="
+                    entry.missed
+                      ? 'bg-rose-500/25 text-rose-200'
+                      : 'bg-amber-500/25 text-amber-200'
+                  "
+                >
+                  {{ entry.missed ? "休眠补发" : "到点提醒" }}
+                </span>
+                <span
+                  v-if="entry.todo.remind_at"
+                  class="tabular-nums text-amber-200/90"
+                >
+                  {{ extractTimeFromRemindAt(entry.todo.remind_at) }}
+                </span>
+              </div>
+              <p class="mt-1 truncate text-xs font-medium text-amber-50">
+                {{ entry.todo.title }}
+              </p>
+            </div>
+            <button
+              type="button"
+              title="关闭提醒"
+              class="shrink-0 rounded px-1 text-xs text-slate-400 hover:bg-white/10 hover:text-slate-100"
+              @click="dismissReminder(entry.todo.id)"
+            >
+              &times;
+            </button>
+          </div>
+
+          <div class="mt-1.5 flex items-center justify-end gap-1.5 text-[10px]">
+            <template v-if="entry.todo.id > 0">
+              <button
+                type="button"
+                class="rounded-md bg-white/10 px-2 py-0.5 text-slate-200 hover:bg-white/20"
+                @click="spotlightTodo(entry.todo)"
+              >
+                定位
+              </button>
+              <button
+                type="button"
+                class="rounded-md bg-amber-500/20 px-2 py-0.5 text-amber-200 hover:bg-amber-500/30"
+                @click="snoozeFromReminder(entry, 10)"
+              >
+                延后 10 分钟
+              </button>
+              <button
+                type="button"
+                class="rounded-md bg-emerald-500 px-2 py-0.5 font-medium text-slate-950 hover:bg-emerald-400"
+                @click="completeFromReminder(entry)"
+              >
+                完成
+              </button>
+            </template>
+            <button
+              v-else
+              type="button"
+              class="rounded-md bg-amber-500/25 px-2 py-0.5 text-amber-100 hover:bg-amber-500/35"
+              @click="dismissReminder(entry.todo.id)"
+            >
+              知道了
+            </button>
+          </div>
         </div>
       </div>
 
@@ -602,6 +1035,7 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
         >
           <div class="flex items-center gap-1.5">
             <input
+              ref="quickInputRef"
               v-model="newTitle"
               type="text"
               :placeholder="
@@ -753,7 +1187,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
             <li
               v-for="item in todayTodos"
               :key="item.id"
-              class="group rounded-xl border border-white/8 bg-white/5 px-2.5 py-2 transition-colors hover:border-white/15 hover:bg-white/8"
+              class="group rounded-xl border px-2.5 py-2 transition-colors"
+              :class="
+                highlightedTodoId === item.id
+                  ? 'border-amber-400/70 bg-amber-500/15'
+                  : 'border-white/8 bg-white/5 hover:border-white/15 hover:bg-white/8'
+              "
             >
               <!-- 编辑模式 -->
               <div v-if="editingId === item.id" class="space-y-2">
@@ -908,7 +1347,12 @@ function priorityBadge(priority: number): { label: string; cls: string } | null 
                 <li
                   v-for="item in group.items"
                   :key="item.id"
-                  class="group rounded-xl border border-white/8 bg-white/5 px-2.5 py-2 transition-colors hover:border-white/15 hover:bg-white/8"
+                  class="group rounded-xl border px-2.5 py-2 transition-colors"
+                  :class="
+                    highlightedTodoId === item.id
+                      ? 'border-amber-400/70 bg-amber-500/15'
+                      : 'border-white/8 bg-white/5 hover:border-white/15 hover:bg-white/8'
+                  "
                 >
                   <div v-if="editingId === item.id" class="space-y-2">
                     <input

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
   CreateTodoPayload,
+  ShortcutStatus,
   TodoItem,
   TodoSummary,
   UpdateTodoPayload,
@@ -85,10 +86,42 @@ export function todoRolloverOverdue(today: string): Promise<number> {
   return invoke<number>("todo_rollover_overdue", { today });
 }
 
+export function todoSnoozeReminder(id: number, minutes: number): Promise<TodoItem> {
+  return invoke<TodoItem>("todo_snooze_reminder", { id, minutes });
+}
+
+export function reminderSendTest(): Promise<void> {
+  return invoke<void>("reminder_send_test");
+}
+
 export function settingsGet(): Promise<AppSettings> {
   return invoke<AppSettings>("settings_get");
 }
 
 export function settingsUpdate(key: string, value: string): Promise<AppSettings> {
   return invoke<AppSettings>("settings_update", { key, value });
+}
+
+export function autostartGet(): Promise<boolean> {
+  return invoke<boolean>("autostart_get");
+}
+
+export function autostartSet(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>("autostart_set", { enabled });
+}
+
+export function shortcutGet(): Promise<ShortcutStatus> {
+  return invoke<ShortcutStatus>("shortcut_get");
+}
+
+export function shortcutUpdate(shortcut: string): Promise<ShortcutStatus> {
+  return invoke<ShortcutStatus>("shortcut_update", { shortcut });
+}
+
+export function windowSetAlwaysOnTop(alwaysOnTop: boolean): Promise<boolean> {
+  return invoke<boolean>("window_set_always_on_top", { alwaysOnTop });
+}
+
+export function windowResetCenter(): Promise<void> {
+  return invoke<void>("window_reset_center");
 }
