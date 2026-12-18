@@ -1,30 +1,67 @@
+<div align="center">
+
 # TODOlist
 
-这是一款轻量化 Windows 桌面待办事项应用，采用置顶悬浮窗口与屏幕边缘吸附信息条双形态设计，帮助你高效记录和管理日常与未来任务。
+**把今天的待办放在 Windows 屏幕边缘。**
 
-## Windows 边缘吸附
+展开时是一张置顶清单，收起后只留一条进度栏。看一眼就知道今天完成了多少、下一件事是什么。
 
-拖动标题栏空白区域，在距当前显示器工作区顶部、左侧或右侧 16 个物理像素以内松开，即可吸附。拖动信息条或展开后的标题栏离开边缘，即可恢复悬浮窗口。
+[**下载 Windows x64 安装包 · 2.34 MiB**](https://github.com/See-YouL/TODOlist/releases/download/v0.1.0/TODOlist_0.1.0_x64-setup.exe) · [v0.1.0 发布说明](https://github.com/See-YouL/TODOlist/releases/tag/v0.1.0)
 
-标题栏和信息条由应用自行拖动，不更改 Windows 贴靠设置。悬浮窗口和展开面板都可以从四边或四角拖动调整大小，最小尺寸为 280×320 逻辑像素。缩放时拉开贴屏的一边可解除吸附。收起后的信息条尺寸固定，再次展开或拖离时恢复本次运行中调整的尺寸。
+</div>
 
-信息条显示今日完成进度、下一项待办和提醒时间。提醒点蓝色表示还有 15 分钟以上，黄色表示即将到点，红色表示已到时间。支持在设置中切换**悬停展开**（悬停 180 毫秒展开、移出 160 毫秒后收起）或**点击展开**（点击信息条展开，失焦或点击标题栏收起按钮后缩回）。当多屏拔插或分辨率变化导致窗口离屏或越界时，自动触发工作区复位与边界贴合保护。
+## 从第一条待办开始
 
-## 定时提醒与系统常驻
+1. **安装**　运行 `TODOlist_0.1.0_x64-setup.exe`，按向导为当前用户安装。若系统缺少 WebView2，安装程序需要联网下载运行时。
+2. **记录**　按 `Alt + Space` 呼出清单并聚焦输入框。可以先记下今天的任务，也可以为未来某一天安排提醒。快捷键冲突时可在设置中更换。
+3. **贴边**　拖动标题栏到屏幕顶部、左侧或右侧附近松手。悬停展开清单，拖离边缘恢复悬浮窗。喜欢手动控制时，可在设置中改为点击展开。
 
-应用内置基于单定时器（`tokio::select!`）的轻量后台提醒引擎，空闲时避免轮询占用 CPU。待办到点后发送 Windows 原生 Toast 通知，并在悬浮窗口与边缘吸附条上触发视觉高亮与可选提示音；同时支持一键完成或延后 10 分钟。
+> 安装包未签名，Windows 可能显示“未知发布者”。请从本仓库的 Release 下载并核对下方校验值。
 
-通过监听 Windows 休眠/睡眠唤醒（`WM_POWERBROADCAST`）、系统时间跳变（`WM_TIMECHANGE`）与锁屏解锁（`WM_WTSSESSION_CHANGE`），可自动检查并补发休眠期间错过的提醒。
+## 日常使用
 
-支持系统托盘右键菜单（显示/隐藏窗口、切换置顶、恢复居中位置、开机自启、退出）、随 Windows 登录自动启动（`tauri-plugin-autostart`），以及全局快捷键（默认 `Alt+Space`，可在设置面板自定义或切换预设）一键呼出并聚焦快速输入框。
+| 想做什么 | 怎么用 |
+| --- | --- |
+| 快速查看进度 | 吸附条显示今日进度、下一条待办和提醒时间。黄色表示即将到点，红色表示已到时间。 |
+| 暂时推迟任务 | 收到提醒后可直接完成或延后 10 分钟。电脑从睡眠中唤醒后，应用会检查错过的提醒。 |
+| 接着处理昨天的事 | 在设置中开启自动顺延，昨天未完成的事项会转到今天。 |
+| 减少遮挡 | 拖动窗口四边或四角调整大小，在三套主题间切换，或将失焦透明度调至 45%–100%。 |
+| 找回窗口 | 从系统托盘菜单恢复居中，也可切换置顶和开机自启。 |
+| 备份清单 | 数据保存在本机 SQLite 数据库中。每日自动备份最多保留 5 份，设置页也可立即备份。 |
 
-## 个性化设置、容灾保护与安装包交付
+<details>
+<summary>核对 v0.1.0 安装包的 SHA-256</summary>
 
-- **个性化设置**：支持失焦透明度滑块调节（45%~100%）、吸附展开方式切换（悬停展开 / 点击展开）、三套界面主题切换（深空石板 / 午夜极光 / 浅色磨砂）、昨日未完成自动顺延开关与长文本两行截断悬浮提示。
-- **数据库异常备份保护**：启动自动执行 SQLite 完整性校验（`PRAGMA quick_check`）与每日滚动快照备份（最多保留 5 份于 `backups/` 目录，亦支持设置页手动立即备份）；若遇数据库文件损坏，自动隔离损坏文件并优先从最近健康备份恢复。
-- **Windows NSIS 安装包**：采用中文安装向导（`SimpChinese`）、当前用户免管理员安装（`currentUser`）、WebView2 `downloadBootstrapper` 静默引导与 `lzma` 压缩，卸载后自动清理开机自启注册表残留。在 `Project/` 目录执行 `pnpm tauri build --bundles nsis` 可生成 `Project/src-tauri/target/release/bundle/nsis/TODOlist_0.1.0_x64-setup.exe`（约 2.34 MB）。
+在下载目录中打开 PowerShell，运行以下命令。
 
-## 目录结构
+```powershell
+Get-FileHash .\TODOlist_0.1.0_x64-setup.exe -Algorithm SHA256
+```
+
+结果应为 `297FCA9D8215EB3F74166A0FF9977DFD0C2B67E21AC2364780624DA4846D3CCE`。
+
+</details>
+
+## 开发与构建
+
+使用 Tauri 2、Vue 3、TypeScript、Tailwind CSS 和 Rust 构建。请先阅读[环境配置手册](Docs/EnvSetupGuide.md)和[开发计划](Plan/DevelopmentPlan.md)。
+
+在仓库根目录执行以下命令。
+
+```powershell
+pnpm --dir Project install --frozen-lockfile
+pnpm --dir Project tauri dev
+```
+
+退出开发模式后，运行测试并构建 Windows 安装包。
+
+```powershell
+cargo test --locked --manifest-path Project/src-tauri/Cargo.toml
+pnpm --dir Project tauri build --bundles nsis
+```
+
+<details>
+<summary>目录结构</summary>
 
 ```text
 TODOlist/
@@ -33,6 +70,7 @@ TODOlist/
 ├── Plan/                        # 计划目录
 │   └── DevelopmentPlan.md       # 分阶段开发计划
 ├── Project/                     # 项目源码目录（Tauri v2 + Vue 3 + TypeScript + Tailwind CSS）
+│   ├── dist/                    # 前端生产构建产物（自动生成）
 │   ├── public/                  # 静态资源目录
 │   ├── src/                     # 前端源码目录
 │   │   ├── api/                 # Tauri IPC 调用与日期工具封装
@@ -51,6 +89,7 @@ TODOlist/
 │   ├── src-tauri/               # Tauri Rust 后端目录
 │   │   ├── capabilities/        # Tauri v2 窗口与插件权限配置
 │   │   │   └── default.json     # 主窗口控制与通知插件权限
+│   │   ├── gen/schemas/         # Tauri 自动生成的权限架构文件
 │   │   ├── icons/               # 应用、托盘与安装包图标资源
 │   │   ├── nsis/                # Windows NSIS 安装包扩展脚本目录
 │   │   │   └── hooks.nsh        # 卸载后清理开机自启注册表残留钩子
@@ -65,6 +104,7 @@ TODOlist/
 │   │   │   │   └── mod.rs       # 自定义移动缩放、工作区吸附、多屏复位与唤醒监听
 │   │   │   ├── lib.rs           # 应用初始化、容灾托管、托盘菜单与全局快捷键
 │   │   │   └── main.rs          # Windows 桌面程序入口
+│   │   ├── target/              # Rust 测试与发布产物，安装包位于 release/bundle/nsis/
 │   │   ├── build.rs             # Tauri 构建脚本
 │   │   ├── Cargo.lock           # Rust 依赖锁文件
 │   │   ├── Cargo.toml           # Rust 包与依赖配置（主程序名 TODOlist）
@@ -78,6 +118,8 @@ TODOlist/
 │   └── vite.config.ts           # Vite 与 Tailwind CSS 构建配置
 ├── AGENTS.md                    # AI Agent 规则文件（所有 AI 工具访问工程前必须先读取）
 ├── Operation.md                 # AI Agent 操作日志文件（每次记录在顶部追加）
-├── README.md                    # 项目说明文档
+├── README.md                    # 应用介绍、下载安装与开发构建指南
 └── TODOlist.code-workspace      # VS Code 工作区配置文件
 ```
+
+</details>

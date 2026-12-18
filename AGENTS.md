@@ -26,6 +26,7 @@ TODOlist/
 ├── Plan/                        # 计划目录
 │   └── DevelopmentPlan.md       # 分阶段开发计划
 ├── Project/                     # 项目源码目录（Tauri v2 + Vue 3 + TypeScript + Tailwind CSS）
+│   ├── dist/                    # 前端生产构建产物（自动生成）
 │   ├── public/                  # 静态资源目录
 │   ├── src/                     # 前端源码目录
 │   │   ├── api/                 # Tauri IPC 调用与日期工具封装
@@ -44,6 +45,7 @@ TODOlist/
 │   ├── src-tauri/               # Tauri Rust 后端目录
 │   │   ├── capabilities/        # Tauri v2 窗口与插件权限配置
 │   │   │   └── default.json     # 主窗口控制与通知插件权限
+│   │   ├── gen/schemas/         # Tauri 自动生成的权限架构文件
 │   │   ├── icons/               # 应用、托盘与安装包图标资源
 │   │   ├── nsis/                # Windows NSIS 安装包扩展脚本目录
 │   │   │   └── hooks.nsh        # 卸载后清理开机自启注册表残留钩子
@@ -58,6 +60,7 @@ TODOlist/
 │   │   │   │   └── mod.rs       # 自定义移动缩放、工作区吸附、多屏复位与唤醒监听
 │   │   │   ├── lib.rs           # 应用初始化、容灾托管、托盘菜单与全局快捷键
 │   │   │   └── main.rs          # Windows 桌面程序入口
+│   │   ├── target/              # Rust 测试与发布产物，安装包位于 release/bundle/nsis/
 │   │   ├── build.rs             # Tauri 构建脚本
 │   │   ├── Cargo.lock           # Rust 依赖锁文件
 │   │   ├── Cargo.toml           # Rust 包与依赖配置（主程序名 TODOlist）
@@ -71,6 +74,6 @@ TODOlist/
 │   └── vite.config.ts           # Vite 与 Tailwind CSS 构建配置
 ├── AGENTS.md                    # AI Agent 规则文件（所有 AI 工具访问工程前必须先读取）
 ├── Operation.md                 # AI Agent 操作日志文件（每次记录在顶部追加）
-├── README.md                    # 项目说明文档
+├── README.md                    # 应用介绍、下载安装与开发构建指南
 └── TODOlist.code-workspace      # VS Code 工作区配置文件
 ```
